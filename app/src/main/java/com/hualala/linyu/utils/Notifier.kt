@@ -145,6 +145,12 @@ object Notifier {
             .setPriority(NotificationCompat.PRIORITY_LOW)
             // 点它就是想回使用页看当前状态，不是回首页
             .setContentIntent(openApp(context, tab = 0, target = target))
+        val deadline = PrefsHelper.autoDisconDeadline(snCode)
+        if (deadline > 0) {
+            val at = android.text.format.DateFormat.getTimeFormat(context).format(java.util.Date(deadline))
+            builder.setContentText(if (deadline > System.currentTimeMillis()) "将在 $at 尝试停水并结算"
+                else "已超时，停水未确认，请检查水表")
+        }
         if (target != null) builder.addAction(stopAction(context, target))
         val n = builder.build()
 
@@ -212,7 +218,8 @@ object Notifier {
         alert: Boolean,
         title: String,
         body: String,
-        tab: Int = 0
+        tab: Int = 0,
+        tag: String? = null
     ) {
         if (!canNotify(context)) return
         ensureChannels(context)
@@ -237,7 +244,7 @@ object Notifier {
             .setContentIntent(openApp(context, tab))
             .build()
 
-        notify(context, id, n)
+        notify(context, id, n, tag)
     }
 
     /**
@@ -273,53 +280,39 @@ object Notifier {
             body = "用时 ${formatDuration(elapsedSec)} · 结算中…")
     }
 
-    /**
-     * 停止请求发出去了，但**没确认到设备真的停了**（多半是断网）。
-     *
-     * ⚠️ 这条不能省，也不能拿「使用结束」凑合。水可能还在流、钱还在扣，
-     * 报一条「使用结束」就是**谎报**——用户据此走人，问题要到看账单时才发现。
-     *
-     * 文案刻意短：标题只写状态、正文只带设备名 + 后果。
-     * 以前正文塞的是 `closeResult.message`，而那条消息长这样——
-     * 「关阀请求没发出去：Unable to resolve host "v3-api.china-qzxy.cn"」，
-     * 异常类名和主机名全在里面，通知栏折成三行，用户一个字都得不到有用信息。
-     * 具体原因仍然进日志（`AppLogger.w`），那是排查用的，不是给用户看的。
-     *
-     * 用 [ID_FINISHED] 是对的：它和「结算中」「使用结束」抢同一个位置，
-     * 三种结果互斥，不该在通知栏里并排躺着。
-     */
-    fun showCloseUnconfirmed(context: Context, deviceName: String) {
-        if (!PrefsHelper.notifyEnabled || !PrefsHelper.notifyFinished) return
+    /** 失败提醒按订单区分，超时后手动停水成功也能撤下原提醒。 */
+    fun showCloseUnconfirmed(context: Context, deviceName: String, target: ShowerOrderTarget, automatic: Boolean) {
+        val enabled = if (automatic) PrefsHelper.notifyAutoClose else PrefsHelper.notifyFinished
+        if (!PrefsHelper.notifyEnabled || !enabled) return
+        val title = if (automatic) "已超时，停水未确认" else "停水未确认"
         postEvent(context, ID_FINISHED, alert = true,
-            title = "关阀状态未确认 · ${shortName(deviceName)}",
-            body = "网络异常，设备可能仍在用水，请重试",
-            tab = 0)
+            title = "$title · ${shortName(deviceName)}",
+            body = "设备可能仍在出水，请靠近水表，检查蓝牙和网络后手动重试",
+            tag = warningTag(target))
     }
 
-    /** 服务端明确拒绝关阀，保留停止入口并展示服务端原因。 */
-    fun showCloseFailed(context: Context, deviceName: String, reason: String) {
-        if (!PrefsHelper.notifyEnabled || !PrefsHelper.notifyFinished) return
-        postEvent(context, ID_FINISHED, alert = true,
-            title = "关阀失败 · ${shortName(deviceName)}",
-            body = "关闭结果未确认，设备可能仍在出水，请检查设备后重试",
-            tab = 0)
+    private fun warningTag(target: ShowerOrderTarget) =
+        "stop-${PrefsHelper.notifyRequestCode(target.snCode)}-${target.startedAtMs}"
+
+    fun clearStopWarning(context: Context, target: ShowerOrderTarget) {
+        runCatching { NotificationManagerCompat.from(context).cancel(warningTag(target), ID_FINISHED) }
     }
 
     /** 手动停止。点通知去账单页——刚消费完，多半想看这笔账 */
-    fun showFinished(context: Context, deviceName: String, elapsedSec: Int, money: Double?) {
+    fun showFinished(context: Context, deviceName: String, elapsedSec: Int, money: Double?, detail: String? = null) {
         if (!PrefsHelper.notifyEnabled || !PrefsHelper.notifyFinished) return
         postEvent(context, ID_FINISHED, alert = false,
             title = "使用结束 · ${shortName(deviceName)}",
-            body = resultBody(elapsedSec, money),
+            body = detail ?: resultBody(elapsedSec, money),
             tab = 1)
     }
 
     /** 设备超时自动关停。同样去账单页 */
-    fun showAutoClosed(context: Context, deviceName: String, elapsedSec: Int, money: Double?) {
+    fun showAutoClosed(context: Context, deviceName: String, elapsedSec: Int, money: Double?, detail: String? = null) {
         if (!PrefsHelper.notifyEnabled || !PrefsHelper.notifyAutoClose) return
         postEvent(context, ID_AUTO_CLOSED, alert = true,
-            title = "设备已自动关停 · ${shortName(deviceName)}",
-            body = resultBody(elapsedSec, money),
+            title = "本次用水已自动结束 · ${shortName(deviceName)}",
+            body = detail ?: resultBody(elapsedSec, money),
             tab = 1)
     }
 
@@ -434,7 +427,7 @@ object Notifier {
         ).build()
     }
 
-    private fun notify(context: Context, id: Int, n: android.app.Notification) {
+    private fun notify(context: Context, id: Int, n: android.app.Notification, tag: String? = null) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(
                 context,
@@ -444,7 +437,7 @@ object Notifier {
         if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) return
         // 权限可能在检查后、实际发送前被撤销，仍保留异常保护。
         try {
-            NotificationManagerCompat.from(context).notify(id, n)
+            NotificationManagerCompat.from(context).notify(tag, id, n)
         } catch (_: SecurityException) {
             Unit
         }

@@ -9,5 +9,7 @@ data class ActiveOrder(
     val preDeduct: Double,
     val projectId: String? = null,
     val accountId: String? = null,
-    val authOwner: String? = null
+    val authOwner: String? = null,
+    val stopAttempts: Int = 0,
+    val lastStopAttemptMs: Long = 0L
 )

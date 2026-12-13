@@ -67,7 +67,7 @@ class ScreenFlowTest {
         screen.setContent {
             WaterTheme {
                 if (!using.value) WaterHome(data, {}, {}, {}, {}, {}, {}, {}, {})
-                else InUse("东区浴室 03", "TEST-03", 188, 0, 5.0, false, true, {}, {})
+                else InUse("东区浴室 03", "TEST-03", 188, 1612, 5.0, false, true, {}, {})
             }
         }
         screen.onNodeWithText("蓝牙搜设备").assertIsDisplayed()
@@ -77,6 +77,7 @@ class ScreenFlowTest {
         screen.runOnIdle { using.value = true }
         screen.onNodeWithText("停止并结算").assertIsDisplayed()
         screen.onNodeWithText("03:08").assertExists()
+        screen.onNodeWithText("26:52 后尝试停水结算").assertIsDisplayed()
         screen.onNodeWithText("确认开水").assertDoesNotExist()
         saveForReview("order")
     }

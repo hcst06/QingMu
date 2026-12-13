@@ -59,7 +59,10 @@ object BleShowerController {
         val orderNo: String,
         val projectId: String? = null,
         val accountId: String? = null,
-        val authOwner: String? = null
+        val authOwner: String? = null,
+        val startedAtMs: Long = 0L,
+        /** 仅在原连接写入成功或已核对本人订单后有效；反序列化后必须重新核对。 */
+        @Transient val verifiedConnection: Boolean = false
     )
 
     sealed interface OpenOutcome {
@@ -258,7 +261,9 @@ object BleShowerController {
                     AppLogger.i("蓝牙恢复用水：orderNo=${original.orderNo.ifBlank { "服务端未返回" }}")
                     return OpenOutcome.Resumed(Session(
                         device.snCode, connectAddress, st.protocolType, st.randomNumber, "", original.orderNo,
-                        context.projectId, context.accountId, login.owner
+                        context.projectId, context.accountId, login.owner,
+                        startedAtMs = restoreTarget.startedAtMs,
+                        verifiedConnection = confirmedOrderNo != null && confirmedOrderNo == original.orderNo
                     ))
                 }
             }
@@ -280,10 +285,11 @@ object BleShowerController {
                     val order = queryCurrentOrder()
                     if (order != null && pending.identifiesRunningOrder(st.state, order)) {
                         ShowerController.ensureActiveOrder(device.snCode, pending.session.orderNo, device,
-                            newOrderStartedAtMs = pending.startedAt)
+                            newOrderStartedAtMs = pending.startedAt, deviceSeconds = pending.deviceSeconds)
                         PrefsHelper.clearPendingBleOpen(pending)
                         return OpenOutcome.Resumed(pending.session.copy(
-                            protocolType = st.protocolType, randomNumber = st.randomNumber
+                            protocolType = st.protocolType, randomNumber = st.randomNumber,
+                            startedAtMs = pending.startedAt, verifiedConnection = true
                         ))
                     }
                 }
@@ -430,7 +436,7 @@ object BleShowerController {
                 accountId = context.accountId,
                 authOwner = login.owner
             )
-            val pendingWrite = PendingBleOpen(session, System.currentTimeMillis())
+            val pendingWrite = PendingBleOpen(session, System.currentTimeMillis(), resp.data.autoDisConTime)
             ProjectAuthRepository.requireCurrent(login)
             if (!withContext(Dispatchers.IO) { PrefsHelper.savePendingBleOpen(pendingWrite) }) {
                 return OpenOutcome.Failed("无法保存订单状态，请重试")
@@ -446,9 +452,9 @@ object BleShowerController {
                 // 蓝牙路径以前漏了这一步（4G 路径在 openValve 里有），
                 // 服务拿到空列表直接 `first()` 崩溃，进程死掉、连接丢失、阀关不了。
                 ShowerController.ensureActiveOrder(device.snCode, session.orderNo, device,
-                    newOrderStartedAtMs = pendingWrite.startedAt)
+                    newOrderStartedAtMs = pendingWrite.startedAt, deviceSeconds = pendingWrite.deviceSeconds)
                 PrefsHelper.clearPendingBleOpen(pendingWrite)
-                OpenOutcome.Opened(session)
+                OpenOutcome.Opened(session.copy(startedAtMs = pendingWrite.startedAt, verifiedConnection = true))
             } else {
                 // 命令发出去了但设备没回确认——**不能当失败**，费率包可能已经写进去了
                 AppLogger.w("费率包已发送但设备未确认，结果未知")
@@ -549,7 +555,8 @@ object BleShowerController {
         ble: BleController,
         session: Session,
         loginCode: String,
-        telephone: String
+        telephone: String,
+        onDisconnect: () -> Unit = {}
     ): SettleOutcome {
         // ① 关阀
         if (!ble.closeValve()) {
@@ -562,10 +569,13 @@ object BleShowerController {
         // 实测（2026-09-30，同一笔订单 97547 对比）：在同一连接里"关阀后立刻采集"的
         // 数据会被服务端判 226「加密校验失败」（账单停在 0.0）；而"重新连接后采集"的
         // 数据能被接受（补结算路径稳定成功，见 openValve 的 state=3 分支）。
+        onDisconnect()
         ble.disconnect()
         delay(600)
         suspend fun tryReconnect(): Boolean = try {
             ble.connect(session.mac) is BleConnectResult.Ready
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (t: Throwable) {
             AppLogger.e("关阀后重连异常", t)
             false
@@ -604,10 +614,31 @@ object BleShowerController {
             AppLogger.i("关阀重连后设备已空闲，无需采集写回")
             return SettleOutcome.Uploaded(null, recordCleared = true)
         }
+        return settleClosed(ble, st, session, loginCode, telephone)
+    }
+
+    /** 只采集设备明确报告的待结算记录。仍在出水或状态未知时保留停止入口。 */
+    internal suspend fun settleClosed(
+        ble: BleController,
+        st: DeviceQueryState,
+        session: Session,
+        loginCode: String,
+        telephone: String
+    ): SettleOutcome {
+        if (st.state != STATE_PENDING_SETTLE && st.state != STATE_PENDING_SETTLE_ALT) {
+            return SettleOutcome.CloseFailed("停水未确认，请检查水表并重试")
+        }
         val context = try { sessionContext(session, loginCode) }
         catch (e: kotlinx.coroutines.CancellationException) { throw e }
         catch (_: Exception) { return SettleOutcome.PartialSettlement("已关闭，账户待核对，请重新登录后结算") }
-        val result = settlePending(ble, st, loginCode, telephone, context)
+        val result = try {
+            settlePending(ble, st, loginCode, telephone, context)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // 3/6 已确认关阀，上传响应丢失不能触发再次关阀或自动重传。
+            return SettleOutcome.PartialSettlement("已停水，消费上传结果待核对")
+        }
         if (result !is SettleOutcome.Uploaded) {
             reportFail(loginCode, telephone, session)
         }

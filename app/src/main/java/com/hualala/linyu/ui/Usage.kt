@@ -36,7 +36,7 @@ internal fun ConfirmDevice(
 ) {
     val message = when (action) {
         MeterAction.CHECKING -> "正在核对设备和订单…"
-        MeterAction.OPEN -> "请对照机身编号。确认后按学校费率计费，用完请点「停止并结算」。"
+        MeterAction.OPEN -> "请对照机身编号。确认后按学校费率计费。水表提供时限时，轻沐会在到期时尝试停水结算。无时限请手动停止并结算。"
         MeterAction.RESUME -> "已找到本人订单。返回用水页不会新开一单。"
         MeterAction.RETRY -> "暂时无法核对状态。请检查网络或在趣智校园查看当前订单。"
         MeterAction.IN_USE -> "这台水表正在使用中，请选择空闲的设备。"
@@ -87,11 +87,15 @@ internal fun InUse(
             }
         }
         Pool {
-            Column(Modifier.padding(start = 22.dp, top = 28.dp, bottom = 52.dp)) {
+            Column(Modifier.padding(start = 22.dp, end = 22.dp, top = 28.dp, bottom = 52.dp)) {
                 Text("已用时长", color = Mint, fontWeight = FontWeight.Medium)
                 Text(elapsedLabel(elapsed), fontWeight = FontWeight.SemiBold, fontSize = if (elapsed > 3599) 34.sp else 42.sp,
                     lineHeight = 56.sp, color = Foam)
-                if (timeLeft > 0) Text("预计 ${elapsedLabel(timeLeft)} 后自动停止", color = Foam, fontSize = 13.sp)
+                when {
+                    stopping -> Text("正在确认停水状态…", color = Foam, fontSize = 14.sp)
+                    timeLeft > 0 -> Text("${elapsedLabel(timeLeft)} 后尝试停水结算", color = Foam, fontSize = 14.sp)
+                    timeLeft < 0 -> Text("已超时，停水尚未确认", color = Foam, fontSize = 14.sp)
+                }
             }
         }
         Surface(color = MaterialTheme.colorScheme.surface, shape = Panel) {
@@ -101,7 +105,10 @@ internal fun InUse(
                 if (deposit.isFinite() && deposit > 0) DetailRow("预扣金额", MoneyFormat.withSymbol(deposit))
             }
         }
-        Text("请保持蓝牙开启并留在水表附近。返回桌面不会停止用水。", color = MaterialTheme.colorScheme.onSurfaceVariant,
+        val overdue = timeLeft < 0 && !stopping
+        Text(if (overdue) "设备可能仍在出水。请靠近水表，检查蓝牙和网络，手动重试「停止并结算」。"
+            else "请保持蓝牙开启并留在水表附近。返回桌面不会停止用水。",
+            color = if (overdue) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
             lineHeight = 23.sp, fontSize = 15.sp, modifier = Modifier.fillMaxWidth())
         Button(onStop, Modifier.fillMaxWidth().heightIn(min = 64.dp), enabled = !stopping,
             shape = ActionShape, colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)) {

@@ -40,7 +40,10 @@ data class BleDownRateData(
     val liquidOrderNo: String? = null,
 
     /** 费率明细 */
-    val rate: String? = null
+    val rate: String? = null,
+
+    /** 仅在该蓝牙表的开水响应明确给出时使用，单位同联网表，秒。 */
+    val autoDisConTime: Int? = null
 )
 
 /**
