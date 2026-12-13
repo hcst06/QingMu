@@ -4,9 +4,9 @@
 
 用蓝牙找水表，或扫描设备码开始洗澡。首页能查余额，单独充值可以直接从登录页进入。
 
-**[下载 Android 安装包](https://github.com/hcst06/QingMu/releases/download/v1.0.0/QingMu-1.0.apk)**　·　[看 45.5 秒演示](https://github.com/hcst06/QingMu/releases/download/v1.0.0/QingMu-1.0-demo-mobile.mp4)　·　[使用指南](docs/quick-start.md)　·　[全部发布文件](https://github.com/hcst06/QingMu/releases/tag/v1.0.0)
+**[下载 Android 安装包](https://raw.githubusercontent.com/hcst06/QingMu/749a0762a588b9aafe112d6e472eb081654629e4/QingMu-1.0.apk)**　·　[下载 45.5 秒演示](https://raw.githubusercontent.com/hcst06/QingMu/749a0762a588b9aafe112d6e472eb081654629e4/QingMu-1.0-demo-mobile.mp4)　·　[使用指南](docs/quick-start.md)　·　[1.0 发布说明](https://github.com/hcst06/QingMu/releases/tag/v1.0.0)
 
-轻沐是基于 [LinYu 3.2.1](https://github.com/yehu-imei/linyu/tree/v3.2.1) 改编的**趣智校园第三方客户端**，由社区独立构建。支持 Android 8.0 及以上系统，包名为 `app.qingmu.water`。各校设备和账号规则可能不同，首次试用请保留官方应用。
+轻沐是**趣智校园第三方 Android 客户端**，适用于 Android 8.0 及以上系统。各校设备和账号规则可能不同，首次试用请保留官方应用。
 
 ## 洗澡
 
@@ -20,9 +20,11 @@
 
 支付宝尝试直达充值页，微信尝试打开小程序首页，进入后再点「充值」。付款在趣智校园小程序内完成。先核对小程序主体、学校、本人手机号和金额。
 
-[![点击下载轻沐操作演示，涵盖蓝牙、扫码、开水、停水与充值](docs/images/video.png)](https://github.com/hcst06/QingMu/releases/download/v1.0.0/QingMu-1.0-demo-mobile.mp4)
+[![点击下载轻沐操作演示，涵盖蓝牙、扫码、开水、停水与充值](docs/images/video.png)](https://raw.githubusercontent.com/hcst06/QingMu/749a0762a588b9aafe112d6e472eb081654629e4/QingMu-1.0-demo-mobile.mp4)
 
-视频使用应用界面的离线演示数据和合成普通话旁白。[1080p 完整视频](https://github.com/hcst06/QingMu/releases/download/v1.0.0/QingMu-1.0-demo.mp4) · [中文字幕](https://github.com/hcst06/QingMu/releases/download/v1.0.0/QingMu-1.0-demo.srt) · [图文说明 PDF](https://github.com/hcst06/QingMu/releases/download/v1.0.0/QingMu-guide.pdf)
+视频采用离线演示数据、合成普通话旁白和原创配乐。
+
+[1080p 完整视频](https://raw.githubusercontent.com/hcst06/QingMu/749a0762a588b9aafe112d6e472eb081654629e4/QingMu-1.0-demo.mp4) · [中文字幕](https://raw.githubusercontent.com/hcst06/QingMu/749a0762a588b9aafe112d6e472eb081654629e4/QingMu-1.0-demo.srt) · [视频封面](https://raw.githubusercontent.com/hcst06/QingMu/749a0762a588b9aafe112d6e472eb081654629e4/QingMu-1.0-cover.png) · [图文说明 PDF](https://raw.githubusercontent.com/hcst06/QingMu/749a0762a588b9aafe112d6e472eb081654629e4/QingMu-guide.pdf)
 
 ## 安装与核验
 
@@ -32,9 +34,13 @@
 SHA-256  f140b26f0fd96865068bf1f75eaf594b5b0c878541016ae695d5e269dc7c1138
 ```
 
-[权限与数据](docs/privacy.md) · [构建、测试与签名校验](docs/build.md) · [校验文件](https://github.com/hcst06/QingMu/releases/download/v1.0.0/SHA256SUMS.txt)
+[权限与数据](docs/privacy.md) · [构建、测试与签名校验](docs/build.md) · [校验文件](https://raw.githubusercontent.com/hcst06/QingMu/749a0762a588b9aafe112d6e472eb081654629e4/SHA256SUMS.txt)
 
 提交问题时请隐去手机号、验证码、设备码、订单和支付信息。学校服务或扣费问题请直接联系对应热水服务方。
+
+## 轻沐和 LinYu 有什么关系？
+
+[淋浴（LinYu）3.2.1](https://github.com/yehu-imei/linyu/tree/v3.2.1) 是另一款开源应用。轻沐沿用了它的登录、设备通信和订单处理代码，重新设计了界面，集中保留用水和充值功能。轻沐使用独立包名 `app.qingmu.water` 和独立签名，**无需安装 LinYu**。
 
 ## 开源许可
 
