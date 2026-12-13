@@ -19,8 +19,11 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.hualala.linyu.api.NetworkModule
+import com.hualala.linyu.data.InvitationGate
+import com.hualala.linyu.data.ShowerEvents
 import com.hualala.linyu.data.ShowerOrderTarget
 import com.hualala.linyu.data.canLogoutVoluntarily
+import com.hualala.linyu.service.ShowerWatchService
 import com.hualala.linyu.ui.*
 import com.hualala.linyu.utils.Notifier
 import com.hualala.linyu.utils.PrefsHelper
@@ -38,23 +41,35 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         if (savedInstanceState == null) openOngoing = intent.getBooleanExtra(EXTRA_SHOW_SHOWER, false)
-        val ready = try {
+        val invitation = InvitationGate()
+        val initialAccess = try {
             PrefsHelper.init(applicationContext)
             if (PrefsHelper.isLoggedIn) NetworkModule.restoreFromPrefs()
             Notifier.ensureChannels(applicationContext)
-            true
+            invitation.accepted
         } catch (_: Exception) {
-            false
+            null
         }
         setContent {
             WaterTheme {
+                // Activity 重建时重新核对本机记录，不能从导航参数或保存的界面状态恢复准入。
+                var invited by remember { mutableStateOf(initialAccess) }
                 val snackbars = remember { SnackbarHostState() }
                 var showRecharge by rememberSaveable { mutableStateOf(false) }
                 var showAbout by rememberSaveable { mutableStateOf(false) }
                 var returning by rememberSaveable { mutableStateOf(false) }
                 Box(Modifier.fillMaxSize().safeDrawingPadding(), contentAlignment = Alignment.TopCenter) {
                     Box(Modifier.widthIn(max = 560.dp).fillMaxHeight()) {
-                        if (ready) {
+                        if (invited == false) {
+                            InvitationEntry(snackbars) { input ->
+                                try {
+                                    invitation.verify(input).also { if (it) invited = true }
+                                } catch (_: Exception) {
+                                    invited = null
+                                    false
+                                }
+                            }
+                        } else if (invited == true) {
                             SessionApp(
                                 openOngoing = openOngoing, onOngoingHandled = { openOngoing = false },
                                 showAbout = showAbout, onAbout = { showAbout = true },
@@ -66,13 +81,12 @@ class MainActivity : ComponentActivity() {
                                 Text("加密存储暂时不可用", style = MaterialTheme.typography.headlineSmall)
                                 Hint("请解锁手机后重试。为保护账号，轻沐已暂停登录。若有正在使用的订单，请用趣智校园确认停水。")
                                 SolidButton("重试", ::recreate)
-                                TextButton({ showRecharge = true }) { Text("前往小程序") }
                             }
                         }
                     }
                     SnackbarHost(snackbars, Modifier.align(Alignment.BottomCenter).imePadding().padding(bottom = 12.dp))
                 }
-                if (showRecharge) {
+                if (invited == true && showRecharge) {
                     RechargeSheet(onDismiss = { showRecharge = false }, onLeaving = { returning = true })
                 }
             }
@@ -82,6 +96,55 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         if (intent.getBooleanExtra(EXTRA_SHOW_SHOWER, false)) openOngoing = true
+    }
+
+    // 覆盖安装时可能正在用水。验证前仅允许停止升级前本账号的原订单。
+    @Composable
+    private fun InvitationEntry(bars: SnackbarHostState, verify: (String) -> Boolean) {
+        val targets = remember {
+            PrefsHelper.getActiveOrders().mapNotNull { ShowerOrderTarget.capture(it) }
+        }
+        if (targets.isEmpty()) {
+            InvitationScreen(verify)
+            return
+        }
+        var active by remember { mutableStateOf(targets) }
+        var confirming by remember { mutableStateOf(false) }
+        val stopping by ShowerEvents.stopping.collectAsState()
+        LaunchedEffect(Unit) {
+            targets.forEach { ShowerWatchService.refreshNotification(applicationContext, it) }
+            ShowerEvents.finished.collect { event ->
+                if (active.any { it.snCode == event.snCode }) {
+                    active = active.filter { it.currentOrder() != null }
+                    bars.showSnackbar("请核对现场停水情况和趣智校园账单")
+                }
+            }
+        }
+        LaunchedEffect(Unit) {
+            ShowerEvents.ordersRestored.collect {
+                bars.showSnackbar("尚未确认停水，请靠近水表重试或到趣智校园核实")
+            }
+        }
+        InvitationScreen(verify, if (active.isEmpty()) null else { { confirming = true } })
+        if (confirming && active.isNotEmpty()) {
+            AlertDialog(
+                onDismissRequest = { confirming = false },
+                title = { Text("停止并结算") },
+                text = {
+                    Column(Modifier.verticalScroll(rememberScrollState())) {
+                        Hint("请核对水表编号，确认后会尝试停水并结算原订单。")
+                        active.forEach { target ->
+                            val busy = target.snCode in stopping
+                            TextButton(enabled = !busy, onClick = {
+                                confirming = false
+                                ShowerWatchService.finishShower(applicationContext, target.snCode, target)
+                            }) { Text(if (busy) "正在停止…" else "确认停止 · ${target.snCode}") }
+                        }
+                    }
+                },
+                confirmButton = { TextButton({ confirming = false }) { Text("取消") } }
+            )
+        }
     }
 
     @Composable

@@ -5,6 +5,7 @@ import com.hualala.linyu.data.OrderTimeout
 
 import android.content.Context
 import android.content.SharedPreferences
+import androidx.core.content.edit
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import com.google.gson.Gson
@@ -48,6 +49,11 @@ object PrefsHelper {
         }
         prefs = encrypted
     }
+
+    // 邀请验证属于本次安装，退出校园账号时保留。仅记录已通过的版本摘要。
+    internal var verifiedInvitation: String
+        get() = prefs.getString("verifiedInvitation", "").orEmpty()
+        set(value) = prefs.edit { putString("verifiedInvitation", value) }
 
     var loginCode: String get() = prefs.getString("loginCode", "") ?: ""; set(v) = prefs.edit().putString("loginCode", v).apply()
     var userId: String get() = prefs.getString("userId", "") ?: ""; set(v) = prefs.edit().putString("userId", v).apply()
