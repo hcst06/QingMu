@@ -1,0 +1,16 @@
+# The API models and coroutine type signatures are also read via reflection by Retrofit and Gson.
+-keepattributes Signature,InnerClasses,EnclosingMethod,Exceptions,*Annotation*
+-keep,allowobfuscation,allowshrinking class kotlin.coroutines.Continuation
+-keep,allowobfuscation,allowshrinking class retrofit2.Response
+-keep,allowobfuscation,allowshrinking interface retrofit2.Call
+-keep interface com.hualala.linyu.api.QzxyService { *; }
+-keep class com.hualala.linyu.model.** { *; }
+-keep class com.hualala.linyu.api.** { *; }
+-keep class com.hualala.linyu.data.** { <fields>; }
+-keep class com.hualala.linyu.utils.PrefsHelper$* { *; }
+-keep class com.google.gson.reflect.TypeToken { *; }
+-keep class * extends com.google.gson.reflect.TypeToken
+-keepclasseswithmembers class * { @com.google.gson.annotations.SerializedName <fields>; }
+-dontwarn org.codehaus.mojo.animal_sniffer.IgnoreJRERequirement
+-dontwarn javax.annotation.**
+-dontwarn sun.misc.Unsafe
