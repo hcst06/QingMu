@@ -150,7 +150,7 @@ sealed interface CloseOutcome {
  * - 开阀成功判据 `success && (state == 0 || result == 0 || orderNo != null)`
  */
 object ShowerController {
-    private val closingDevices = mutableMapOf<String, Int>()
+    private val closingDevices = mutableSetOf<String>()
 
     internal fun isClosing(snCode: String): Boolean = synchronized(closingDevices) {
         snCode in closingDevices
@@ -172,8 +172,22 @@ object ShowerController {
     /** 开阀时的 Unix 毫秒时间戳，供小组件的 Chronometer 作基准 */
     fun startedAt(snCode: String): Long = PrefsHelper.getStartedAt(snCode)
 
-    /** 自动关停剩余秒数，0 表示未知/无倒计时 */
-    fun autoDisconRemain(snCode: String): Int = PrefsHelper.getAutoDisconRemain(snCode)
+    /** 按原账号、设备、开单时间和订单号领取一次自动停止，重启也沿用重试次数。 */
+    internal fun claimTimeout(target: ShowerOrderTarget, nowMs: Long): Boolean {
+        val sn = target.snCode
+        var claimed = false
+        ActiveOrderRepository.update { orders ->
+            val index = orders.indexOfFirst { it.snCode == sn }
+            val order = orders.getOrNull(index) ?: return@update
+            if (!PrefsHelper.isLoggedIn || target.startedAtMs <= 0 ||
+                !target.matches(order, PrefsHelper.getStartedAt(sn), NetworkModule.session().owner)) return@update
+            val deadline = PrefsHelper.autoDisconDeadline(sn)
+            if (OrderTimeout.watchDelayMs(order, deadline, nowMs) != 0L) return@update
+            orders[index] = order.copy(stopAttempts = order.stopAttempts + 1, lastStopAttemptMs = nowMs)
+            claimed = true
+        }
+        return claimed
+    }
 
     fun activeOrderFor(snCode: String): ActiveOrder? = ActiveOrderRepository.find(snCode)
 
@@ -282,7 +296,8 @@ object ShowerController {
 
         // 3. 轮询确认开阀（最多 9 次 × 700ms，与 App 内一致）
         var opened = false
-        var autoDiscon = resp.data?.autoDisConTime ?: 0
+        val accepted = resp.data?.takeIf { it.snCode.isNullOrBlank() || it.snCode.equals(snCode, true) }
+        var autoDiscon = accepted?.autoDisConTime ?: 0
 
         // ⚠️ 这个响应里**本来就带 orderNo**，别再扔掉了。
         //
@@ -295,7 +310,7 @@ object ShowerController {
         //   downRateResult resp = {"...","consumeDate":"20260918150627",
         //                          "orderNo":"13200000000000000000","state":1,"result":0,...}
         // 服务端第一次确认开阀时就把 orderNo 给了，白白再问一趟没有任何道理。
-        var confirmedOrderNo = ""
+        var confirmedOrderNo = accepted?.orderNo.orEmpty()
         for (i in 0..8) {
             if (i > 0 && System.currentTimeMillis() >= deadline) return OpenOutcome.Unknown
             delay(700)
@@ -305,11 +320,15 @@ object ShowerController {
                 )
                 ProjectAuthRepository.requireCurrent(session)
                 val d = r.data
+                if (!d?.snCode.isNullOrBlank() && !d?.snCode.equals(snCode, true)) continue
                 if (r.success && (d?.state == 0 || d?.result == 0 || d?.orderNo != null)) {
                     opened = true
-                    confirmedOrderNo = d?.orderNo.orEmpty()
-                    val autoTime = d?.autoDisConTime
-                    if (autoTime != null && autoTime > 0) autoDiscon = autoTime
+                    d?.orderNo?.takeIf { it.isNotBlank() }?.let {
+                        if (confirmedOrderNo.isNotBlank() && confirmedOrderNo != it) autoDiscon = 0
+                        confirmedOrderNo = it
+                    }
+                    // 确认响应优先。明确返回 0 时不要沿用受理阶段的旧时限。
+                    autoDiscon = (d?.autoDisConTime ?: autoDiscon).coerceAtLeast(0)
                     break
                 }
             } catch (e: CancellationException) {
@@ -323,11 +342,9 @@ object ShowerController {
         ProjectAuthRepository.requireCurrent(session)
 
         // 4. 落盘：开阀时间戳 / 活跃订单 / 自动关停倒计时 / 上次使用设备
-        ensureActiveOrder(snCode, confirmedOrderNo, device, newOrderStartedAtMs = System.currentTimeMillis())
+        ensureActiveOrder(snCode, confirmedOrderNo, device, newOrderStartedAtMs = System.currentTimeMillis(),
+            deviceSeconds = autoDiscon)
         rememberDevice(device)
-        if (autoDiscon > 0 && PrefsHelper.getAutoDisconRemain(snCode) <= 0) {
-            PrefsHelper.setAutoDisconRemain(snCode, autoDiscon)
-        }
         return OpenOutcome.Opened(autoDiscon)
     }
 
@@ -337,16 +354,12 @@ object ShowerController {
     suspend fun closeValve(snCode: String, orderNo: String, target: ShowerOrderTarget? = ShowerOrderTarget.capture(snCode)): CloseOutcome {
         if (snCode.isBlank()) return CloseOutcome.Failed("设备信息不完整", null)
         synchronized(closingDevices) {
-            closingDevices[snCode] = (closingDevices[snCode] ?: 0) + 1
+            if (!closingDevices.add(snCode)) return CloseOutcome.Failed("正在确认停水状态", null)
         }
         return try {
             closeValveOnce(snCode, orderNo, target)
         } finally {
-            synchronized(closingDevices) {
-                val remaining = closingDevices.getValue(snCode) - 1
-                if (remaining == 0) closingDevices.remove(snCode)
-                else closingDevices[snCode] = remaining
-            }
+            synchronized(closingDevices) { closingDevices.remove(snCode) }
         }
     }
 
@@ -363,12 +376,13 @@ object ShowerController {
 
         // 关阀前先保留开阀时间，停机确认后会清零。
         val startTime = PrefsHelper.getStartedAt(snCode)
+        fun confirmed(status: OrderPresence.Ended, hint: String? = null): CloseOutcome =
+            if (clearClosedTarget(snCode, target)) CloseOutcome.Closed(startTime, hint, status.replacingOrderOwner)
+            else CloseOutcome.Failed("原订单已变化，请刷新设备", null)
+
         val initial = orderPresence(snCode, original?.orderNo.orEmpty().ifBlank { orderNo }, auth)
         ProjectAuthRepository.requireCurrent(session)
-        if (initial is OrderPresence.Ended) {
-            clearClosedTarget(snCode, target)
-            return CloseOutcome.Closed(startTime, replacingOrderOwner = initial.replacingOrderOwner)
-        }
+        if (initial is OrderPresence.Ended) return confirmed(initial)
         val orderNoResolved = (initial as? OrderPresence.Original)?.orderNo
             ?: return CloseOutcome.Unconfirmed(startTime, "当前订单未确认，请稍后重试")
 
@@ -393,10 +407,7 @@ object ShowerController {
             // 请求结果未知，仅复核原订单状态。
             val status = orderPresence(snCode, orderNoResolved, auth)
             ProjectAuthRepository.requireCurrent(session)
-            if (status is OrderPresence.Ended) {
-                clearClosedTarget(snCode, target)
-                return CloseOutcome.Closed(startTime, replacingOrderOwner = status.replacingOrderOwner)
-            }
+            if (status is OrderPresence.Ended) return confirmed(status)
             return CloseOutcome.Unconfirmed(startTime, "关闭结果未确认，设备可能仍在出水", null)
         }
 
@@ -419,8 +430,7 @@ object ShowerController {
         }
 
         ProjectAuthRepository.requireCurrent(session)
-        clearClosedTarget(snCode, target)
-        return CloseOutcome.Closed(startTime, kickHint, ended?.replacingOrderOwner)
+        return confirmed(requireNotNull(ended), kickHint)
     }
 
     internal suspend fun orderPresence(snCode: String, orderNo: String, auth: Map<String, String>? = null): OrderPresence = try {
@@ -467,8 +477,7 @@ object ShowerController {
             // 并发开阀或恢复已经确认的订单由原入口负责，迟到的刷新不可覆盖或清除。
             if (!isCurrent() || orders.any { it.snCode == snCode }) return@update
             if (presence is OrderPresence.Original) {
-                PrefsHelper.setStartedAt(snCode, attemptedAt)
-                PrefsHelper.clearAutoDiscon(snCode)
+                PrefsHelper.setOrderClock(snCode, attemptedAt)
                 orders.add(newActiveOrder(snCode, presence.orderNo, null, context, session.owner))
                 if (PrefsHelper.occupiedSnCode == snCode) PrefsHelper.clearOccupied()
                 result = WidgetReconcileResult.Running(
@@ -513,8 +522,7 @@ object ShowerController {
             val i = orders.indexOfFirst { it.snCode == snCode }
             if (i >= 0 && target.matches(orders[i], PrefsHelper.getStartedAt(snCode), NetworkModule.session().owner)) {
                 orders.removeAt(i)
-                PrefsHelper.setStartedAt(snCode, 0L)
-                PrefsHelper.clearAutoDiscon(snCode)
+                PrefsHelper.setOrderClock(snCode, 0L)
                 removed = true
             }
         }
@@ -540,6 +548,22 @@ object ShowerController {
         null
     }
 
+
+    /** 只允许在开阀确认初期补记本人订单号，不能在超时后把同一水表的新单当作原单。 */
+    internal fun rememberOpeningNumber(target: ShowerOrderTarget, orderNo: String) {
+        if (orderNo.isBlank() || target.orderNo.isNotBlank()) return
+        val sn = target.snCode
+        val now = System.currentTimeMillis()
+        val deadline = PrefsHelper.autoDisconDeadline(sn)
+        if (now - target.startedAtMs !in 0L..60_000L || (deadline > 0 && now >= deadline)) return
+        ActiveOrderRepository.update { list ->
+            val i = list.indexOfFirst { it.snCode == sn }
+            if (i >= 0 && list[i].orderNo.isBlank() && PrefsHelper.isLoggedIn &&
+                target.matches(list[i], PrefsHelper.getStartedAt(sn), NetworkModule.session().owner)) {
+                list[i] = list[i].copy(orderNo = orderNo)
+            }
+        }
+    }
 
     /** 查询设备上进行中订单的订单号，没有则返回空串 */
     suspend fun queryOrderNo(snCode: String): String {
@@ -604,24 +628,28 @@ object ShowerController {
      * 4G 表路径在 [openValve] 里落盘；蓝牙表路径在 `BleShowerController.openValve`
      * 成功后调用这里，两条路径都得保证「先落盘、再启服务」。
      */
-    fun ensureActiveOrder(snCode: String, orderNo: String, device: DeviceInfo?, newOrderStartedAtMs: Long? = null) {
+    fun ensureActiveOrder(
+        snCode: String, orderNo: String, device: DeviceInfo?, newOrderStartedAtMs: Long? = null,
+        deviceSeconds: Int? = null
+    ) {
         val context = ProjectAuthRepository.knownContext(snCode)
         // 原子地「有则不动、无则加入」——并发时不会重复也不会互相覆盖
         ActiveOrderRepository.update { list ->
             val existing = list.indexOfFirst { it.snCode == snCode }
-            if (existing >= 0 && newOrderStartedAtMs == null) {
-                val old = list[existing]
+            val old = list.getOrNull(existing)
+            if (old != null && newOrderStartedAtMs == null &&
+                (old.orderNo.isBlank() || orderNo.isBlank() || old.orderNo == orderNo) &&
+                (old.authOwner == null || old.authOwner == NetworkModule.session().owner)) {
                 list[existing] = old.copy(orderNo = orderNo.ifEmpty { old.orderNo },
                     projectId = context?.projectId ?: old.projectId,
                     accountId = context?.accountId ?: old.accountId,
                     authOwner = context?.let { NetworkModule.session().owner } ?: old.authOwner)
                 return@update
             }
-            if (newOrderStartedAtMs != null) {
-                if (existing >= 0) list.removeAt(existing)
-                PrefsHelper.setStartedAt(snCode, newOrderStartedAtMs)
-                PrefsHelper.clearAutoDiscon(snCode)
-            }
+            if (existing >= 0) list.removeAt(existing)
+            // 外部发现的订单没有本次开水确认，不能沿用上一单的截止时间。
+            val start = newOrderStartedAtMs ?: 0L
+            PrefsHelper.setOrderClock(snCode, start, OrderTimeout.deadlineMs(start, deviceSeconds))
             list.add(newActiveOrder(snCode, orderNo, device, context, context?.let { NetworkModule.session().owner }))
         }
     }
@@ -643,37 +671,6 @@ object ShowerController {
         accountId = context?.accountId,
         authOwner = owner
     )
-
-    /**
-     * 关阀**没成功**时，把刚才清掉的本地状态**放回去**。
-     *
-     * ## 为什么需要"回滚"这一步
-     *
-     * 停止流程为了体验，是**先清本地状态、再去关阀**的（见 `ShowerWatchService.doFinish`
-     * 的注释：不这么做，用户点完要愣 5 秒界面才动）。代价是关阀万一失败，
-     * 本地已经显示成空闲了，而设备其实还在跑。
-     *
-     * 这会连锁出三个问题，实测都出现了：
-     * 1. 界面/小组件显示空闲，用户以为停了
-     * 2. 等联网后真相反回来（`queryUsing` 查到订单还在），状态**补得回来**
-     * 3. 但 [PrefsHelper.getStartedAt] 已经被清了 → 计时从 0 重新开始，看着像刚开的
-     *
-     * 所以这里把订单和**开阀时间戳一起**放回去。时间戳是关键——少了它，
-     * 即使状态补回来，计时也是错的。
-     *
-     * @param startedAtMs 必须在 `markFinished` **之前**取好再传进来
-     */
-    fun restoreActiveOrder(snCode: String, orderNo: String, startedAtMs: Long) {
-        if (snCode.isEmpty()) return
-        // ⚠️ 顺序：**先把计时写回去，再把订单放回来**。
-        //
-        // 反过来做会出现一个中间态「订单在、计时为 0」，而小组件的卡片是按订单判断"在用"、
-        // 按 `startedAt` 画计时器的——那个中间态会让卡片显示 00:00 并从零开始走秒
-        // （用户看到「计时器清零又重新计时」）。写在这个顺序上，中间态是"空闲"，
-        // 不会画出错误的状态。
-        if (startedAtMs > 0L) PrefsHelper.setStartedAt(snCode, startedAtMs)
-        ensureActiveOrder(snCode, orderNo, null)
-    }
 
     /**
      * 当前设备的**寝室筛选用名**：优先原始设备名，老数据回退到显示名。
@@ -703,9 +700,8 @@ object ShowerController {
     private fun clearDeviceState(snCode: String) {
         ActiveOrderRepository.update { orders ->
             orders.removeAll { it.snCode == snCode }
+            PrefsHelper.setOrderClock(snCode, 0L)
         }
-        PrefsHelper.setStartedAt(snCode, 0L)
-        PrefsHelper.clearAutoDiscon(snCode)
     }
 
 }

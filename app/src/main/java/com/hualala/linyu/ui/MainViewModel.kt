@@ -19,12 +19,11 @@ import com.hualala.linyu.data.ProjectAuthRepository
 import com.hualala.linyu.data.deviceInUse
 import com.hualala.linyu.data.ownedOrderNo
 import com.hualala.linyu.ble.BleController
-import com.hualala.linyu.ble.BleConnectResult
+import com.hualala.linyu.data.BleOrderStop
 import com.hualala.linyu.data.BleShowerController
 import com.hualala.linyu.data.ShowerController
 import com.hualala.linyu.data.ShowerEvents
 import com.hualala.linyu.data.ShowerOrderTarget
-import com.hualala.linyu.data.ActiveOrderRepository
 import com.hualala.linyu.data.usesBluetoothForStop
 import com.hualala.linyu.service.ShowerWatchService
 import com.hualala.linyu.model.ActiveOrder
@@ -35,7 +34,6 @@ import com.hualala.linyu.utils.AppLogger
 import com.hualala.linyu.utils.BluetoothScanner
 import com.hualala.linyu.utils.Notifier
 import com.hualala.linyu.utils.PrefsHelper
-import com.google.gson.Gson
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -46,7 +44,6 @@ import kotlinx.coroutines.launch
 import kotlin.math.abs
 import com.hualala.linyu.utils.MoneyFormat
 import com.hualala.linyu.data.DeviceInfoCache
-import com.hualala.linyu.data.MacFormat
 import com.hualala.linyu.data.SettlementEngine
 
 /**
@@ -81,19 +78,12 @@ class MainViewModel : ViewModel() {
 
     var isShowering by mutableStateOf(false)
     var isStartingShower by mutableStateOf(false)
-    var isStopping by mutableStateOf(false)
+    private var stoppingInApp by mutableStateOf(false)
+    private var stopInProgress by mutableStateOf(false)
+    val isStopping: Boolean get() = stoppingInApp || stopInProgress
 
-    // ── 蓝牙水表（smallTypeId==1 / isBle）──
-    //
-    // 与 4G 表最大的不同：**连接必须跨「开阀 → 用水 → 关阀」整段存活**。
-    // 蓝牙表的阀是手机直连开的，中途断开连接就没法再关阀了，
-    // 所以这两个对象挂在 ViewModel 上，不能像普通请求那样用完即弃。
-
-    /** 当前蓝牙连接。没有进行中的蓝牙用水时为 null */
-    private var bleController: BleController? = null
-
-    /** 当前蓝牙用水会话。开阀成功后写入，结算完清空 */
-    private var bleSession: BleShowerController.Session? = null
+    // 写入未确认时保留连接，供下一次恢复订单时复用。已确认的连接由 BleOrderStop 管理。
+    private var pendingBle: BleController? = null
 
     /**
      * 蓝牙流程的进度文案（null 表示没在进行）。
@@ -165,13 +155,14 @@ class MainViewModel : ViewModel() {
     var showerConsumed by mutableStateOf(0.0)
     var showerPreDeduct by mutableStateOf(0.0)
     var showerElapsedSec by mutableStateOf(0)
-    var autoDisConSec by mutableStateOf(0)   // 自动关停剩余秒数，0 = 未知
+    var autoDisConSec by mutableStateOf(0)   // 0 未设定，-1 到期未确认
     var showerError by mutableStateOf<ShowerError?>(null)
     var toastMessage by mutableStateOf<String?>(null)
 
     // ── 自动关停确认弹窗 ──
     var showAutoCloseDialog by mutableStateOf(false)
     var autoCloseDeviceName by mutableStateOf("")
+    var autoCloseDetail by mutableStateOf<String?>(null)
     var autoCloseElapsed by mutableStateOf(0)
     private var showerPageTarget: ShowerOrderTarget? = null
     private var autoCloseTarget: ShowerOrderTarget? = null
@@ -218,7 +209,6 @@ class MainViewModel : ViewModel() {
     private var currentOrderNo: String? = null
     /** 本轮扫描里已经发起过设备信息查询的 MAC（见 [addDevice]）；[startScan] 时清空 */
     private val queriedThisScan = mutableSetOf<String>()
-    private val gson = Gson()
     private var scanner: BluetoothScanner? = null
     private var timerJob: Job? = null
     private var orderPollJob: Job? = null
@@ -239,29 +229,19 @@ class MainViewModel : ViewModel() {
     private fun sessionScope() = CoroutineScope(viewModelScope.coroutineContext + sessionJob)
 
     init {
-        // 让小组件服务知道「App 还活着、可能握着 BLE 连接」（见 BleArbiter）
-        BleArbiter.appAlive = true
         // 用水结束由 ShowerWatchService 检测（它会清理本地状态并发通知），
         // 这里只负责界面收尾：同步内存状态 + 弹确认框。
         // App 不在前台时这个事件没人收，也没关系——服务那边已经处理完了。
         viewModelScope.launch {
             ShowerEvents.finished.collect { onShowerFinishedFromService(it) }
         }
-        // 关阀未确认时服务会把活跃订单**放回去**（见 restoreActiveOrder）。那件事发生在
-        // `finished` 之后，而上面那个处理已经调 `finishShower` 把设备从内存里删了——
-        // 不在这里重新读一次 Prefs，内存和 Prefs 就会一直对不上。
         viewModelScope.launch {
             ShowerEvents.ordersRestored.collect {
                 syncActiveOrdersFromPrefs()
             }
         }
-        // 通知栏「结束使用」按钮 / 小组件的「关闭」对蓝牙表：服务发来请求，
-        // App 若还持有这台设备的 BLE 连接就用自己的连接关阀（更稳），否则**重连设备**再关。
         viewModelScope.launch {
-            ShowerEvents.stopBleRequest.collect { target ->
-                AppLogger.i("收到服务请求停止蓝牙用水 ${target.snCode}")
-                stopBleShower(target)
-            }
+            ShowerEvents.stopping.collect { stopInProgress = it.isNotEmpty() }
         }
     }
 
@@ -377,7 +357,7 @@ class MainViewModel : ViewModel() {
 
     override fun onCleared() {
         super.onCleared()
-        BleArbiter.appAlive = false
+        pendingBle?.disconnect()
         stopTimer()
         sessionJob.cancel()
         scanner?.stopScan()
@@ -579,7 +559,7 @@ class MainViewModel : ViewModel() {
                 //    不再白试一次云端、再吃一句 306；绝不把 4G 云端表导向蓝牙强制关阀
                 // ② 否则按普通设备走云端；万一回 306，会在下面弹框问用户要不要改用蓝牙
                 if (device.needsBluetoothControl || PrefsHelper.isBleDevice(snCode)) {
-                    startBleShower(device, phone, snCode, restoreTarget = restoreTarget)
+                    startBleShower(device, phone, snCode, restoreTarget)
                     return@launch
                 }
                 // 「查询是否已有订单 → 开阀 → 轮询确认 → 落盘」这套流程在 ShowerController 里，
@@ -589,13 +569,13 @@ class MainViewModel : ViewModel() {
                     is OpenOutcome.Resumed -> {
                         syncActiveOrdersFromPrefs()
                         // 恢复订单：从持久化恢复自动关停剩余时间
-                        enterShowerState(outcome.orderNo, snCode, device, PrefsHelper.getAutoDisconRemain(snCode))
+                        enterShowerState(outcome.orderNo, snCode, device)
                     }
 
                     is OpenOutcome.Opened -> {
                         syncActiveOrdersFromPrefs()
                         val orderNo = ShowerController.activeOrderFor(snCode)?.orderNo?.takeIf { it.isNotBlank() }
-                        enterShowerState(orderNo, snCode, device, outcome.autoDiscon)
+                        enterShowerState(orderNo, snCode, device)
                         if (orderNo == null) startOrderPoll(snCode)
                     }
 
@@ -663,7 +643,7 @@ class MainViewModel : ViewModel() {
      * |---|---|---|
      * | 连接 | 无需连接 | **必须先连上设备**，还要保持在范围内 |
      * | 耗时 | 1~2 秒 | 数秒（连接 + 等状态帧 + 下费率 + 写费率包） |
-     * | 自动关停 | 服务端下发时间 | 设备自己管 |
+     * | 自动关停 | 仅按开水响应的时限 | 仅按开水响应的时限 |
      *
      * ⚠️ 这里**不 disconnect**——连接要留给后面的关阀用。
      * 蓝牙表的阀是手机开的，断开连接就再也关不上了。
@@ -686,11 +666,16 @@ class MainViewModel : ViewModel() {
             return
         }
 
-        val ble = bleController ?: BleController(ctx).also { bleController = it }
-
+        if (restoreTarget != null && BleOrderStop.hasLiveSession(restoreTarget)) {
+            BleArbiter.end(snCode)
+            enterShowerState(null, snCode, device)
+            return
+        }
+        val ble = pendingBle ?: BleController(ctx)
+        pendingBle = null
         bleProgress = "正在连接设备…"
         val result = try {
-            BleShowerController.openValve(
+            val opened = BleShowerController.openValve(
                 ble = ble,
                 device = device,
                 loginCode = PrefsHelper.loginCode,
@@ -698,40 +683,40 @@ class MainViewModel : ViewModel() {
                 restoreTarget = restoreTarget,
                 onProgress = { bleProgress = it }
             )
+            val session = when (opened) {
+                is BleShowerController.OpenOutcome.Opened -> opened.session
+                is BleShowerController.OpenOutcome.Resumed -> opened.session
+                else -> null
+            }
+            if (session != null) {
+                PrefsHelper.markBleDevice(snCode)
+                val target = ShowerOrderTarget.capture(snCode)
+                if (target == null || (restoreTarget != null && !restoreTarget.sameOrderAs(target))) {
+                    ble.disconnect()
+                    toastMessage = "原订单已变化，请核对水表"
+                    syncActiveOrdersFromPrefs()
+                    return
+                }
+                BleOrderStop.attach(ble, session, target)
+            }
+            opened
         } catch (e: CancellationException) {
+            ble.disconnect()
             throw e
         } catch (t: Throwable) {
             AppLogger.e("蓝牙开阀异常", t)
             null
         } finally {
-            // 临界区（连设备 + 开阀）结束即释放，后面的状态处理不需要独占
+            bleProgress = null
             BleArbiter.end(snCode)
         }
-        bleProgress = null
 
         when (result) {
-            is BleShowerController.OpenOutcome.Opened -> {
+            is BleShowerController.OpenOutcome.Opened, is BleShowerController.OpenOutcome.Resumed -> {
                 bleOccupiedSn.remove(snCode)
                 ownerBySn[snCode] = true
-                bleSession = result.session
-                // 会话落盘：小组件服务是另一个入口，关阀时要读它（App 退出也能关阀）
-                PrefsHelper.bleSessionJson = gson.toJson(result.session)
-                // ✅ 开阀成功 ⇒ 这台**确实**是蓝牙表，记下来，以后直接走蓝牙
-                PrefsHelper.markBleDevice(snCode)
-                AppLogger.i("蓝牙开阀成功，进入使用页")
-                // 蓝牙表没有服务端下发的自动关停时间，第四项传 0
-                enterShowerState(null, snCode, device, 0)
-            }
-
-            is BleShowerController.OpenOutcome.Resumed -> {
-                bleOccupiedSn.remove(snCode)
-                ownerBySn[snCode] = true
-                // 恢复用水：设备本来就在出水，不再写费率包、不再重新开阀。
-                // 沿用当前 BLE 连接（session）进入使用页，让用户能继续计时、也能关阀。
-                bleSession = result.session
-                PrefsHelper.bleSessionJson = gson.toJson(result.session)
-                AppLogger.i("蓝牙恢复用水，进入使用页")
-                enterShowerState(null, snCode, device, 0)
+                syncActiveOrdersFromPrefs()
+                enterShowerState(null, snCode, device)
             }
 
             is BleShowerController.OpenOutcome.Recovered -> {
@@ -749,7 +734,7 @@ class MainViewModel : ViewModel() {
                 // 补结算完成：上一笔遗留账单已结清，但设备要等下次 rateOrder 才生成新
                 // randomNumber，立刻开阀会 226。用 toast 温和提示，让用户重新点开阀。
                 AppLogger.i("蓝牙补结算完成，提示重新开阀")
-                releaseBle()
+                ble.disconnect()
                 toastMessage = com.hualala.linyu.utils.UserFeedback.message(result.message)
             }
 
@@ -763,14 +748,14 @@ class MainViewModel : ViewModel() {
                     "这台设备不支持蓝牙控制，已切回普通方式，请重试",
                     ShowerErrorKind.BAD_DEVICE
                 )
-                releaseBle()
+                ble.disconnect()
             }
 
             is BleShowerController.OpenOutcome.Occupied -> {
                 PrefsHelper.markBleDevice(snCode)
                 bleOccupiedSn.add(snCode)
                 ownerBySn[snCode] = false
-                releaseBle()
+                ble.disconnect()
                 showerError = ShowerError(result.message, ShowerErrorKind.IN_USE_BY_OTHERS)
             }
 
@@ -778,34 +763,19 @@ class MainViewModel : ViewModel() {
                 // ⚠️ 这里**不撤销标记**：可能是走远了、设备忙、蓝牙没开，
                 // 但设备本身大概率确实是蓝牙表。撤销了反而要用户重新确认一遍。
                 showerError = ShowerError(result.message, ShowerErrorKind.SERVER_REJECTED)
-                releaseBle()
+                ble.disconnect()
             }
 
             is BleShowerController.OpenOutcome.Unconfirmed -> {
                 showerError = ShowerError(result.message, ShowerErrorKind.UNKNOWN_RESULT)
-                // ⚠️ **故意不断开**：费率包可能已经写进设备、水正在流，
-                // 断开等于把唯一的关阀通道也扔掉了。留在使用页让用户能停。
+                pendingBle = ble
             }
 
             null -> {
                 showerError = ShowerError("蓝牙开阀失败，请重试", ShowerErrorKind.NETWORK)
-                releaseBle()
+                ble.disconnect()
             }
         }
-    }
-
-    /**
-     * 释放蓝牙连接。
-     *
-     * ⚠️ 只在**确定没有进行中的用水**时调用。蓝牙表断开后无法再关阀，
-     * 所以「开阀未确认」那种情况必须保留连接。
-     */
-    private fun releaseBle() {
-        bleController?.disconnect()
-        bleController = null
-        bleSession = null
-        // 会话已结束/失效，落盘那份也要清——否则小组件会拿一条过期会话去关阀
-        PrefsHelper.bleSessionJson = ""
     }
 
     /**
@@ -821,6 +791,7 @@ class MainViewModel : ViewModel() {
     /** 开阀后订单号还没生成，轮询把它补上 */
     private fun startOrderPoll(snCode: String) {
         orderPollJob?.cancel()
+        val target = showerPageTarget ?: return
         orderPollJob = sessionScope().launch {
             for (i in 0..10) {
                 delay(800)
@@ -828,11 +799,12 @@ class MainViewModel : ViewModel() {
                 try {
                     val p = NetworkModule.apiService.queryUsingSafe(snCode = snCode,
                         auth = com.hualala.linyu.data.ProjectAuthRepository.forDevice(snCode).fields())
-                    if (showerSnCode != snCode || currentOrderNo != null) break
+                    if (showerSnCode != snCode || currentOrderNo != null || target.currentOrder() == null) break
                     val orderNo = p.ownedOrderNo(snCode)
                     if (orderNo != null) {
                         currentOrderNo = orderNo
-                        updateOrderNo(snCode, orderNo)
+                        ShowerController.rememberOpeningNumber(target, orderNo)
+                        syncActiveOrdersFromPrefs()
                     } else if (p.deviceInUse != true) checkKick(p.displayMessage)
                 } catch (e: CancellationException) { throw e }
                 catch (e: Exception) { checkKickEx(e) }
@@ -840,29 +812,11 @@ class MainViewModel : ViewModel() {
         }
     }
 
-    private fun updateOrderNo(snCode: String, orderNo: String) {
-        if (orderNo.isBlank()) return
-        ActiveOrderRepository.update { orders ->
-            val i = orders.indexOfFirst { it.snCode == snCode && it.orderNo.isBlank() }
-            if (i >= 0) orders[i] = orders[i].copy(orderNo = orderNo)
-        }
-        syncActiveOrdersFromPrefs()
-    }
-
-    private fun enterShowerState(orderNo: String?, snCode: String, device: DeviceInfo, autoDiscon: Int = 0) {
+    private fun enterShowerState(orderNo: String?, snCode: String, device: DeviceInfo) {
         currentOrderNo = orderNo; isShowering = true
         showerPreDeduct = device.withholdMoney; showerConsumed = 0.0
         showerRemaining = MoneyFormat.format(device.withholdMoney)
-        // 自动关停倒计时。界面上的秒数无条件跟随传入值；
-        // 持久化的截止时间只在没有时才写——恢复订单时传入的本身就是「剩余秒数」，
-        // 若用无条件覆盖的写法会把它当成新的完整时长，倒计时会越恢复越长
-        if (autoDiscon > 0) {
-            autoDisConSec = autoDiscon
-            if (PrefsHelper.getAutoDisconRemain(snCode) <= 0) {
-                PrefsHelper.setAutoDisconRemain(snCode, autoDiscon)
-            }
-        }
-
+        autoDisConSec = PrefsHelper.getAutoDisconRemain(snCode)
         val st = PrefsHelper.getStartedAt(snCode)
         showerElapsedSec = if (st > 0) ((System.currentTimeMillis() - st) / 1000).toInt() else {
             PrefsHelper.setStartedAt(snCode, System.currentTimeMillis()); 0
@@ -950,8 +904,9 @@ class MainViewModel : ViewModel() {
             return
         }
 
-        // 设备自己超时关的：弹确认框把结果告诉用户
+        // 水表或应用定时停止后，给出原订单的结算结果。
         autoCloseDeviceName = e.deviceName
+        autoCloseDetail = e.detail
         autoCloseElapsed = e.elapsedSec
         autoCloseConsumed = e.money   // 可空：null 时弹窗会说「未能获取」而不是 ¥0.00
         autoCloseLoading = false
@@ -987,7 +942,7 @@ class MainViewModel : ViewModel() {
         timerJob?.cancel()
         orderPollJob?.cancel()
         isShowering = false
-        isStopping = false
+        stoppingInApp = false
         showerSnCode = null
         showerPageTarget = null
         currentOrderNo = null
@@ -1004,19 +959,18 @@ class MainViewModel : ViewModel() {
             return
         }
 
-        if (usesBluetoothForStop(snCode, bleSession?.snCode, PrefsHelper.isBleDevice(snCode) ||
+        if (usesBluetoothForStop(snCode, BleOrderStop.sessionSnCode, PrefsHelper.isBleDevice(snCode) ||
                 selectedDevice?.let { it.snCode == snCode && it.needsBluetoothControl } == true)) {
             stopBleShower(target)
             return
         }
 
-        // 挤号等场景：loginCode 已失效，跳过网络请求，直接本地清理，避免再次触发挤号
         val deviceName = target.currentOrder()?.deviceName.orEmpty().ifEmpty { "热水器" }
-        isStopping = true
-        // 关阀等待状态确认期间，通知也显示「正在结束」。
-        appContext?.let { Notifier.showStopping(it, deviceName) }
+        if (!ShowerEvents.beginStop(snCode)) return
+        stoppingInApp = true
         sessionScope().launch {
             try {
+                appContext?.let { Notifier.showStopping(it, deviceName) }
                 // ⚠️ orderNo 必须在**关阀之前**敲定：关阀成功后订单就没了，
                 // `queryUsing` 再也问不出来。而开阀后 orderNo 是异步轮询补上的，
                 // 「开完水马上停」时本地可能还是空串——那就白丢了结算用的那个直答接口。
@@ -1088,7 +1042,8 @@ class MainViewModel : ViewModel() {
                 checkKickEx(e)
                 toastMessage = "停止洗澡失败，请检查网络后重试"
             } finally {
-                if (!isShowering || showerPageTarget?.sameOrderAs(target) == true) isStopping = false
+                ShowerEvents.endStop(snCode)
+                if (!isShowering || showerPageTarget?.sameOrderAs(target) == true) stoppingInApp = false
                 if (isActive && target.currentOrder() != null) {
                     appContext?.let { ShowerWatchService.refreshNotification(it, target) }
                 }
@@ -1111,85 +1066,33 @@ class MainViewModel : ViewModel() {
             return
         }
         val ble = deviceUsesBluetooth || PrefsHelper.isBleDevice(snCode)
-        if (!usesBluetoothForStop(snCode, bleSession?.snCode, ble)) {
+        if (!usesBluetoothForStop(snCode, BleOrderStop.sessionSnCode, ble)) {
             toastMessage = "请在用水页结束这次用水"
             return
         }
         stopBleShower(target)
     }
 
-    /** 结束该订单。重连使用独立连接，避免断开另一台设备的会话。 */
     private fun stopBleShower(target: ShowerOrderTarget) {
-        val snCode = target.snCode
-        val order = target.currentOrder()
-        val context = appContext
-        if (order == null || context == null) {
-            toastMessage = if (order == null) "原订单已结束" else "应用上下文丢失，请重试"
-            endStopAttempt()
-            return
-        }
-        val affectsPage = isShowering && showerSnCode == snCode
-        if (affectsPage && isStopping) return
-        if (!BleArbiter.begin(snCode, "app")) {
-            toastMessage = "该设备正在处理其他蓝牙操作，请稍候再试"
-            endStopAttempt()
-            return
-        }
-
-        val activeSession = bleSession?.takeIf { it.matchesBleOrder(target, order.orderNo) }
-        val liveConnection = bleController?.takeIf { activeSession != null && it.isReady }
-        val loginCode = PrefsHelper.loginCode
-        val telephone = phone
-        isStopping = true
-        Notifier.showStopping(context, order.deviceName.ifEmpty { "热水器" })
+        val context = appContext ?: return
+        if (isStopping || target.currentOrder() == null) return
+        if (!ShowerEvents.beginStop(target.snCode)) return
+        stoppingInApp = true
         sessionScope().launch {
-            val ble = liveConnection ?: BleController(context)
             try {
-                val session = if (liveConnection != null) requireNotNull(activeSession) else {
-                    val stored = runCatching {
-                        gson.fromJson(PrefsHelper.bleSessionJson, BleShowerController.Session::class.java)
-                    }.getOrNull()?.takeIf { it.matchesBleOrder(target, order.orderNo) }
-                    val address = activeSession?.mac ?: stored?.mac
-                        ?: MacFormat.connectAddressFor(order.deviceMac)
-                    if (affectsPage) bleProgress = "正在重新连接设备…"
-                    val state = if (ble.connect(address) is BleConnectResult.Ready) ble.query() else null
-                    if (state == null) {
-                        toastMessage = "蓝牙连接失败，请靠近设备后重试"
-                        return@launch
-                    }
-                    if (target.currentOrder() == null) return@launch
-                    if (state.state == 0) {
-                        finishShower(snCode, null, target)
-                        return@launch
-                    }
-                    BleShowerController.Session(
-                        snCode = snCode, mac = address, protocolType = state.protocolType,
-                        randomNumber = state.randomNumber, consumeDate = stored?.consumeDate.orEmpty(),
-                        orderNo = order.orderNo, projectId = order.projectId,
-                        accountId = order.accountId, authOwner = target.owner
-                    )
-                }
-                if (target.currentOrder() == null) return@launch
-                if (affectsPage) bleProgress = "正在关闭设备…"
-                when (val outcome = BleShowerController.closeAndSettle(ble, session, loginCode, telephone)) {
+                Notifier.showStopping(context, target.currentOrder()?.deviceName.orEmpty().ifEmpty { "热水器" })
+                when (val result = BleOrderStop.stop(context, target, automatic = false)) {
                     is BleShowerController.SettleOutcome.Uploaded -> {
-                        val yuan = MoneyFormat.milliToYuan(outcome.rawUpMoney)
-                        if (yuan != null && yuan > 0) PrefsHelper.recordConsume(snCode, yuan)
-                        finishShower(snCode, yuan, target)
-                        if (!outcome.recordCleared) {
-                            toastMessage = "账单已结清，但设备清理未确认，请靠近设备再点一次"
-                        }
-                        if (bleController === ble && bleSession === session) releaseBle()
+                        finishShower(target.snCode, MoneyFormat.milliToYuan(result.rawUpMoney), target)
+                        if (!result.recordCleared) toastMessage = "账单已结清，设备清理待确认，请靠近水表核对"
                     }
                     is BleShowerController.SettleOutcome.PartialSettlement -> {
-                        finishShower(snCode, null, target)
-                        if (affectsPage) toastMessage = "已关闭，金额请稍后查看账单"
-                        if (bleController === ble && bleSession === session) releaseBle()
+                        finishShower(target.snCode, null, target)
+                        toastMessage = "已停水，结算待确认，请靠近水表并核对账单"
                     }
-                    is BleShowerController.SettleOutcome.CloseFailed -> {
-                        toastMessage = "关闭结果未确认，设备可能仍在出水"
-                        AppLogger.w("蓝牙关阀失败，保留使用页以便重试")
-                    }
+                    is BleShowerController.SettleOutcome.CloseFailed ->
+                        toastMessage = "停水未确认，请靠近水表后重试"
+                    null -> syncActiveOrdersFromPrefs()
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -1197,45 +1100,18 @@ class MainViewModel : ViewModel() {
                 AppLogger.e("蓝牙停止异常", e)
                 toastMessage = "停止失败，请重试"
             } finally {
-                if (liveConnection == null) ble.disconnect()
-                BleArbiter.end(snCode)
-                if (affectsPage) {
-                    bleProgress = null
-                    if (!isShowering || showerPageTarget?.sameOrderAs(target) == true) isStopping = false
-                }
-                endStopAttempt()
-                if (isActive && target.currentOrder() != null) {
-                    ShowerWatchService.refreshNotification(context, target)
-                }
+                ShowerEvents.endStop(target.snCode)
+                stoppingInApp = false
+                if (isActive && target.currentOrder() != null) ShowerWatchService.refreshNotification(context, target)
             }
         }
-    }
-
-    private fun BleShowerController.Session.matchesBleOrder(target: ShowerOrderTarget, actualOrderNo: String): Boolean =
-        snCode == target.snCode && (authOwner == null || authOwner == target.owner) &&
-            (orderNo.isBlank() || actualOrderNo.isBlank() || orderNo == actualOrderNo)
-
-    /** 完成停止流程：退出洗澡界面，清理状态，显示结算结果 */
-    /**
-     * 一次停止尝试结束（**成败都算**）：收掉小组件托管过来的「正在关闭…」并重绘桌面。
-     *
-     * 小组件的关阀有两种走法，busy 的归属跟着操作走：
-     *
-     * | 走法 | busy 谁清 |
-     * |---|---|
-     * | 服务自己关（App 进程不在） | `WidgetBleService` 的 finally |
-     * | 转交 App 关（App 握着连接） | **本方法**——转交时 busy 被保留，一直显示「正在关闭…」直到真正关完 |
-     *
-     * 少了这里的收尾，转交路径的卡片会在关阀中途弹回「使用中」继续计时，
-     * 过一两秒才变空闲——用户看到的就是「闪一下正在关闭、又接着计时」。
-     */
-    private fun endStopAttempt() {
     }
 
     private fun finishShower(snCode: String, consumed: Double?, target: ShowerOrderTarget?, replacingOrderOwner: Boolean? = null) {
         if (target != null) {
             if (target.owner != NetworkModule.session().owner) return
             if (ShowerController.isRunning(snCode) && !ShowerController.clearClosedTarget(snCode, target)) return
+            appContext?.let { Notifier.clearStopWarning(it, target) }
         }
         syncActiveOrdersFromPrefs()
         invalidateFinancialFreshness()
@@ -1249,7 +1125,7 @@ class MainViewModel : ViewModel() {
             return
         }
         isShowering = false
-        isStopping = false
+        stoppingInApp = false
 
         if (consumed != null && consumed > 0) {
             toastMessage = "已停止，本次消费 ${MoneyFormat.withSymbol(consumed)}"
@@ -1262,8 +1138,6 @@ class MainViewModel : ViewModel() {
         showerRemaining = "0.00"; showerElapsedSec = 0
         autoDisConSec = 0
         showerSnCode = null; showerPageTarget = null; timerJob?.cancel(); orderPollJob?.cancel()
-        // ⚠️ 小组件的「正在关闭…」由本进程收尾：转交过来的关阀（见 WidgetBleService），
-        // busy 一直保留到这里，清掉后卡片才落到「空闲」。
     }
 
     fun logout(preserveActiveRecovery: Boolean = false) {
@@ -1272,11 +1146,10 @@ class MainViewModel : ViewModel() {
         sessionJob.cancel()
         sessionJob = SupervisorJob(viewModelScope.coroutineContext[Job])
 
-        // 释放蓝牙连接。能走到这里说明**没有进行中的用水**——
-        // 有活跃订单时 `canLogoutVoluntarily` 会先拦住，所以断连是安全的。
-        // ⚠️ 蓝牙表断开后就再也关不了阀，这句话是这里唯一的安全保证，别绕过。
-        releaseBle()
-
+        // 会话失效时保留订单凭据，供同一账号重新登录后核对。
+        pendingBle?.disconnect()
+        pendingBle = null
+        BleOrderStop.release(preserveSession = preserveActiveRecovery)
 
         // 停止蓝牙扫描
         try { scanner?.stopScan() } catch (_: Exception) {}
@@ -1287,6 +1160,9 @@ class MainViewModel : ViewModel() {
         showerSnCode = null
         showerPageTarget = null
         autoCloseTarget = null
+        showAutoCloseDialog = false
+        autoCloseDetail = null
+        autoDisConSec = 0
         currentOrderNo = null
         showerConsumed = 0.0
         showerPreDeduct = 0.0

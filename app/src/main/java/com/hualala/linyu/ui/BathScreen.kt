@@ -166,7 +166,8 @@ internal fun BathScreen(vm: MainViewModel, recharge: () -> Unit, account: () -> 
             "确认用蓝牙开水", { if (ready()) vm.confirmBleRetry() }, vm::dismissBleRetry)
         vm.showAutoCloseDialog -> MessageBox("本次用水已结束",
             vm.autoCloseDeviceName + "\n用时 " + elapsedLabel(vm.autoCloseElapsed) + "\n" +
-                (vm.autoCloseConsumed?.let { "消费 " + MoneyFormat.withSymbol(it) } ?: "金额请以趣智校园账单为准"),
+                (vm.autoCloseConsumed?.let { "消费 " + MoneyFormat.withSymbol(it) } ?: "金额请以趣智校园账单为准") +
+                (vm.autoCloseDetail?.let { "\n$it" } ?: ""),
             "知道了", vm::confirmAutoClose)
         end != null -> MessageBox("停止并结算", "请确认要结束本人在 ${end.deviceName} 的用水。\n设备号 ${end.snCode}", "确认停止", {
             val target = ShowerOrderTarget.capture(end)

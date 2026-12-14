@@ -25,6 +25,38 @@ import java.io.File
 class ScreenFlowTest {
     @get:Rule val screen = createAndroidComposeRule<ComponentActivity>()
 
+    @Test fun invitationRejectsBlankAndWrongInputAndAllowsRetryWithKeyboard() {
+        val entered = mutableStateOf(false)
+        val window = screen.activity.window
+        fun protected() = window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE != 0
+        screen.setContent {
+            WaterTheme {
+                if (!entered.value) InvitationScreen(onVerify = {
+                    entered.value = it == "test-only"
+                    entered.value
+                })
+            }
+        }
+        val submit = screen.onNodeWithText("验证并进入")
+        val field = screen.onNode(hasSetTextAction())
+        screen.onNodeWithText("停止当前用水").assertDoesNotExist()
+        submit.assertIsDisplayed().assertIsNotEnabled()
+        saveForReview("invite")
+        field.performTextInput("   ")
+        submit.assertIsNotEnabled()
+        field.performTextReplacement("wrong")
+        screen.runOnIdle { assertTrue(protected()) }
+        screen.onNodeWithText("查看").performClick()
+        submit.performClick()
+        screen.onNodeWithText("邀请码不正确，请重试").assertIsDisplayed()
+        screen.onNodeWithText("查看").assertExists()
+        field.performTextReplacement("  test-only  ")
+        screen.onNodeWithText("邀请码不正确，请重试").assertDoesNotExist()
+        field.performImeAction()
+        submit.assertDoesNotExist()
+        screen.runOnIdle { assertTrue(entered.value); assertFalse(protected()) }
+    }
+
     private fun withSignIn(recharge: () -> Unit = {}): LoginViewModel {
         val vm = LoginViewModel()
         val window = screen.activity.window
@@ -67,7 +99,7 @@ class ScreenFlowTest {
         screen.setContent {
             WaterTheme {
                 if (!using.value) WaterHome(data, {}, {}, {}, {}, {}, {}, {}, {})
-                else InUse("东区浴室 03", "TEST-03", 188, 0, 5.0, false, true, {}, {})
+                else InUse("东区浴室 03", "TEST-03", 188, 1612, 5.0, false, true, {}, {})
             }
         }
         screen.onNodeWithText("蓝牙搜设备").assertIsDisplayed()
@@ -77,6 +109,7 @@ class ScreenFlowTest {
         screen.runOnIdle { using.value = true }
         screen.onNodeWithText("停止并结算").assertIsDisplayed()
         screen.onNodeWithText("03:08").assertExists()
+        screen.onNodeWithText("26:52 后尝试停水结算").assertIsDisplayed()
         screen.onNodeWithText("确认开水").assertDoesNotExist()
         saveForReview("order")
     }

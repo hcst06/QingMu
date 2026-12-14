@@ -6,14 +6,21 @@ import android.content.Intent
 import android.os.IBinder
 import androidx.core.content.ContextCompat
 import com.hualala.linyu.api.NetworkModule
-import com.hualala.linyu.data.CloseDisposition
+import com.hualala.linyu.data.BleArbiter
+import com.hualala.linyu.data.BleOrderStop
+import com.hualala.linyu.data.BleShowerController
+import com.hualala.linyu.data.OrderTimeout
+import com.hualala.linyu.data.ProjectAuthRepository
+import com.hualala.linyu.data.SettlementEngine
+import com.hualala.linyu.utils.MoneyFormat
+import com.hualala.linyu.api.ProjectAuthContext
+import kotlinx.coroutines.CancellationException
 import com.hualala.linyu.data.CloseOutcome
 import com.hualala.linyu.data.KeyedTaskRegistry
 import com.hualala.linyu.data.OrderPresence
 import com.hualala.linyu.data.ShowerController
 import com.hualala.linyu.data.ShowerEvents
 import com.hualala.linyu.data.ShowerOrderTarget
-import com.hualala.linyu.data.closeDisposition
 import com.hualala.linyu.data.monitorSerials
 import com.hualala.linyu.utils.AppLogger
 import com.hualala.linyu.utils.Notifier
@@ -29,29 +36,10 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.currentCoroutineContext
 import java.util.concurrent.atomic.AtomicInteger
-import com.hualala.linyu.data.SettlementEngine
 
 /**
- * 用水监控（前台服务）。
- *
- * ## 为什么必须有它
- *
- * 原来「倒计时 + 每 15 秒轮询订单」这两件事写在 `MainViewModel.timerJob` 里，
- * 而那个 Job：
- * - 在 [com.hualala.linyu.ui.MainViewModel.minimizeShower] 里被 cancel —— 退出洗澡页就停摆
- * - 只在 `startShower` 里启动 —— **从小组件开阀时压根不会启动**
- *
- * 结果就是：退出使用页、或者从桌面小组件开的水，超时了也没人管，
- * 小组件会一直卡在「使用中」。
- *
- * 搬到服务里之后，监控跟界面彻底解耦：App 在不在前台、有没有被划掉，都不影响。
- *
- * ## 判定逻辑
- *
- * **唯一判据是「服务端还有没有这个订单」**，倒计时只决定什么时候醒过来查：
- * - 每 15 秒一轮；快关停时（剩余 ≤ 14 秒）改成精确等到那一刻
- * - 查到订单没了 → 结束流程
- * - 请求失败（不确定）→ 什么都不做，下一轮再说，**绝不因为一次网络抖动就误判结束**
+ * 独立于页面监控每笔用水。倒计时只触发停止请求，确认原订单结束后才能结算。
+ * 联网表另行轮询服务端，蓝牙表只使用设备应答判断停水。
  */
 class ShowerWatchService : Service() {
 
@@ -104,9 +92,7 @@ class ShowerWatchService : Service() {
             return START_STICKY
         }
 
-        // 两种「结束用水」请求，流程完全一样：
-        //   ACTION_FINISH      —— 用户在小组件上点了停止
-        //   ACTION_STOP_SHOWER —— 通知栏那条上的「结束使用」按钮
+        // 首页停止和通知栏停止都只接受原订单目标。
         if (intent?.action == ACTION_FINISH || intent?.action == Notifier.ACTION_STOP_SHOWER) {
             val sn = intent.getStringExtra(EXTRA_SNCODE).orEmpty()
             val target = ShowerOrderTarget.fromIntent(intent)
@@ -123,22 +109,8 @@ class ShowerWatchService : Service() {
                 }
                 return START_NOT_STICKY
             }
-            finishingCount.incrementAndGet()
-            watchJobs.remove(sn)?.cancel()
-            // 先挂前台通知：用 startForegroundService 起的服务，5 秒内不挂就会被系统崩掉
-            attachForeground(Notifier.showStopping(this, deviceNameFor(sn)))
-            scope.launch {
-                try {
-                    doFinish(target)
-                } finally {
-                    finishingCount.decrementAndGet()
-                    if (PrefsHelper.isLoggedIn && ShowerController.isRunning(sn)) {
-                        startWatching(sn)
-                    }
-                    updateForegroundOrStop()
-                }
-            }
-            return START_NOT_STICKY
+            requestFinish(target, automatic = false)
+            return START_STICKY
         }
 
         if (!PrefsHelper.isLoggedIn) {
@@ -168,178 +140,160 @@ class ShowerWatchService : Service() {
     // ════════════════════════════════════════════
 
     private suspend fun watch(snCode: String) {
-        AppLogger.i("ShowerWatch 开始监控 $snCode")
-        while (scope.isActive) {
-            // 快关停了就精确等到那一刻，否则 15 秒一轮
-            val remain = PrefsHelper.getAutoDisconRemain(snCode)
-            delay(if (remain in 1..14) remain * 1000L else 15_000L)
+        while (currentCoroutineContext().isActive && PrefsHelper.isLoggedIn) {
+            val target = ShowerOrderTarget.capture(snCode) ?: return
+            val order = target.currentOrder() ?: continue
+            val deadline = if (target.startedAtMs > 0) PrefsHelper.autoDisconDeadline(snCode) else 0L
+            delay(OrderTimeout.watchDelayMs(order, deadline, System.currentTimeMillis()))
 
-            if (!PrefsHelper.isLoggedIn) break
-            if (ShowerController.isClosing(snCode)) continue
-            if (!ShowerController.isRunning(snCode)) break
-            val target = ShowerOrderTarget.capture(snCode) ?: continue
-
-            // ⚠️ 蓝牙表**不能**用云端订单判断：它没有 4G，服务端 tcpDevice 通道
-            // 里根本没有它的订单，queryUsing 永远回 data=null → 会被当成
-            // 「订单没了」误触发自动结算（水其实还在流）。
-            // 蓝牙表的结束只来自用户主动停止（App / 通知栏按钮），看本地状态即可。
-            val status = if (PrefsHelper.isBleDevice(snCode)) {
-                if (ShowerController.isRunning(snCode)) OrderPresence.Original(target.orderNo)
-                else OrderPresence.Ended()
-            } else {
-                ShowerController.orderPresence(snCode, target.orderNo)
+            val current = target.currentOrder() ?: continue
+            val bluetooth = PrefsHelper.isBleDevice(snCode)
+            if (ShowerController.isClosing(snCode) || snCode in ShowerEvents.stopping.value ||
+                (bluetooth && BleArbiter.busySnCode() != null)) {
+                delay(1_000)
+                continue
             }
-            if (ShowerController.isClosing(snCode)) continue
-            if (target.currentOrder() == null) continue
 
-            if (status is OrderPresence.Ended && finish(target, status.replacingOrderOwner)) return
+            val now = System.currentTimeMillis()
+            if (OrderTimeout.watchDelayMs(current, deadline, now) == 0L &&
+                ShowerController.claimTimeout(target, now)) {
+                // 由独立任务处理，重复点击停止不能取消已经发出的关阀或上传。
+                if (requestFinish(target, automatic = true)) return
+                continue
+            }
+
+            // 蓝牙表在云端可能始终查不到在用订单，不能据此报停。
+            if (bluetooth) continue
+            when (val status = ShowerController.orderPresence(snCode, current.orderNo)) {
+                is OrderPresence.Ended -> if (finish(target, status.replacingOrderOwner)) return
+                is OrderPresence.Original -> ShowerController.rememberOpeningNumber(target, status.orderNo)
+                OrderPresence.Unknown -> Unit
+            }
         }
-        AppLogger.i("ShowerWatch 退出监控 $snCode")
     }
 
-    /** 检测到用水结束。手动关阀正在等待确认时，继续监控，不抢先结算。 */
-    private suspend fun finish(target: ShowerOrderTarget, replacingOrderOwner: Boolean?): Boolean {
-        val snCode = target.snCode
-        // 已经被别处清理过了（比如用户在 App 里手动停的）——不重复处理
-        if (!ShowerController.isRunning(snCode)) {
-            return true
-        }
-
-        val startedAt = target.startedAtMs
-        val elapsed = elapsedSec(startedAt)
-        val deviceName = deviceNameFor(snCode)
-        val orderNo = target.currentOrder()?.orderNo ?: return !ShowerController.isRunning(snCode)
-        val settlementContext = try { com.hualala.linyu.data.ProjectAuthRepository.forDevice(snCode) }
-        catch (e: kotlinx.coroutines.CancellationException) { throw e }
-        catch (_: Exception) { return true }
-
-        // ⚠️ 顺序要紧：先清本地状态，小组件的 isRunning() 才会变 false。
-        // 以前没有这一步，所以自动关停后小组件永远停在「使用中」。
-        if (!ShowerController.markFinishedFromWatch(target)) return !ShowerController.isRunning(snCode)
+    private fun requestFinish(target: ShowerOrderTarget, automatic: Boolean): Boolean {
+        val sn = target.snCode
+        val order = target.currentOrder() ?: return false
+        if (!ShowerEvents.beginStop(sn)) return false
         finishingCount.incrementAndGet()
-        // 旧账单结算期间，同一设备的新订单也能注册自己的监控。
-        currentCoroutineContext()[Job]?.let { watchJobs.remove(snCode, it) }
+        watchJobs.remove(sn)?.cancel()
+        attachForeground(Notifier.showStopping(this, order.deviceName.ifBlank { "热水器" }))
+        scope.launch {
+            try {
+                doFinish(target, automatic)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                AppLogger.e("停水结果未确认", e)
+                if (target.currentOrder() != null) failed(target, automatic)
+            }
+        }.invokeOnCompletion {
+            ShowerEvents.endStop(sn)
+            finishingCount.decrementAndGet()
+            if (scope.isActive) {
+                if (ShowerOrderTarget.capture(sn) != null) startWatching(sn)
+                updateForegroundOrStop()
+            }
+        }
+        return true
+    }
+
+    /** 轮询发现原订单已结束。只有成功移除原单的任务可以继续查账。 */
+    private suspend fun finish(target: ShowerOrderTarget, replacingOrderOwner: Boolean?): Boolean {
+        val sn = target.snCode
+        val order = target.currentOrder() ?: return false
+        val context = try {
+            ProjectAuthRepository.forDevice(sn)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return false
+        }
+        if (!ShowerController.markFinishedFromWatch(target)) return false
+        finishingCount.incrementAndGet()
+        currentCoroutineContext()[Job]?.let { watchJobs.remove(sn, it) }
         try {
-
-            // 状态先更新，金额到达后更新原通知。
-            val automatic = replacingOrderOwner == null
-            val noticeID = if (automatic) Notifier.ID_AUTO_CLOSED else Notifier.ID_FINISHED
-            val title = if (automatic) "设备已自动关停" else "使用结束"
-            Notifier.showSettling(this, noticeID, "$title · $deviceName", elapsed)
-            val finished = ShowerEvents.Finished(
-                snCode, deviceName, elapsed, null, autoClosed = automatic, target = target,
-                replacingOrderOwner = replacingOrderOwner
-            )
-            if (!automatic) ShowerEvents.notifyFinished(finished)
-
-            val money = try {
-                SettlementEngine.settleAmount(orderNo, startedAt, snCode, deviceName, settlementContext)
-            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-            catch (_: Exception) { null }
-
-            if (automatic) Notifier.showAutoClosed(this, deviceName, elapsed, money)
-            else Notifier.showFinished(this, deviceName, elapsed, money)
-            AppLogger.i("ShowerWatch 检测到结束 $snCode 用时 ${elapsed}s 消费 $money")
-
-            if (automatic) ShowerEvents.notifyFinished(finished.copy(money = money))
+            settleCloud(target, order.orderNo, order.deviceName.ifBlank { "热水器" }, context,
+                automatic = replacingOrderOwner == null, replacingOrderOwner = replacingOrderOwner)
         } finally {
             finishingCount.decrementAndGet()
         }
         return true
     }
 
-    /**
-     * 用户主动结束用水。
-     *
-     * 关阀确认和账单结算合起来可能超过小组件广播
-     * `goAsync()` 约 10 秒的预算——在广播里做的话，最后那条带金额的通知发不出去。
-     * 服务没有这个时限，所以整条流程都在这儿。
-     */
-    private suspend fun doFinish(target: ShowerOrderTarget) {
-        val snCode = target.snCode
-        // 压根没在用水就别走这套。
-        // 少了这道检查，点一下通知栏的「结束用水」（那时已经没有活跃订单了）
-        // 会跑完整个流程：closeValve 失败、settleAmount 因为 startedAt=0
-        // 拿回上一次的账单金额，最后弹一条「用时 0 秒 · 消费 ¥上次的金额」的假通知。
-        if (target.currentOrder() == null || ShowerController.isClosing(snCode)) {
-            // 小组件的 busy 归服务管（见 LinYuWidgetProvider.markDelegated），
-            // 这条提前返回也必须清掉，否则卡片会永远卡在「正在关闭…」
-            return
-        }
+    private fun failed(target: ShowerOrderTarget, automatic: Boolean) {
+        val order = target.currentOrder() ?: return
+        val name = order.deviceName.ifBlank { "热水器" }
+        Notifier.showCloseUnconfirmed(this, name, target, automatic)
+        ShowerEvents.notifyOrdersRestored()
+    }
 
-        val startedAt = target.startedAtMs
-        val elapsed = elapsedSec(startedAt)
-        val deviceName = deviceNameFor(snCode)
-
-        // 蓝牙表：云端 `closeOrder` 对它不适用（orderNo 为空会报「订单号不能为空」），
-        // 关阀要靠 App 内存里的 BLE 连接。服务没有这条连接，只能发事件让 App 走
-        // stopBleShower。App 进程不在（连接已丢）时，App 也关不了，如实提示用户。
-        if (PrefsHelper.isBleDevice(snCode)) {
-            AppLogger.i("ShowerWatch 检测到蓝牙表 $snCode，转发给 App 走 BLE 关阀")
-            ShowerEvents.notifyStopBleRequest(snCode, target)
-            return
-        }
-
-        // ⚠️ orderNo 必须在**关阀之前**敲定，所以它在 `markFinished` 之前读——
-        // 本地清理会把活跃订单删掉，之后就再也读不到（`queryUsing` 也问不出来了，
-        // 因为订单已经没了）。而开阀后 orderNo 是异步轮询补上的，
-        // 「开完水马上停」时本地存的还是空串，那就白丢了结算用的那个直答接口。
-        val orderNo = ShowerController.resolveOrderNo(snCode, target)
-        val settlementContext = try { com.hualala.linyu.data.ProjectAuthRepository.forDevice(snCode) }
-        catch (e: kotlinx.coroutines.CancellationException) { throw e }
-        catch (e: Exception) {
-            Notifier.showCloseFailed(this, deviceName, e.message ?: "设备账户不可用")
-            return
-        }
-
-        // 保留原订单、项目账户和开始时间直到关阀确认；小组件 busy 提供“正在关闭”反馈。
-        // ⚠️ 这里**故意不清 busy**：清了小组件会立刻变成「空闲」，
-        // 用户在等待关阀确认时看不到操作进度。
-        // 留着它，卡片会一直显示「正在关闭…」，等关阀完再一起清（见下）。
-
-        // 关阀结果决定后续分支；失败和未确认都不能进入结算或完成通知。
-        val closeResult = ShowerController.closeValve(snCode, orderNo, target)
-
-        when (closeDisposition(closeResult)) {
-            CloseDisposition.RESTORE_FAILED -> {
-                val message = (closeResult as CloseOutcome.Failed).message
-                AppLogger.w("ShowerWatch 关阀失败 $snCode: $message")
-                Notifier.showCloseFailed(this, deviceName, message)
-                ShowerEvents.notifyOrdersRestored()
+    /** 手动、通知栏和定时停止共用同一套订单核验与关阀确认。 */
+    private suspend fun doFinish(target: ShowerOrderTarget, automatic: Boolean) {
+        val sn = target.snCode
+        val order = target.currentOrder() ?: return
+        val name = order.deviceName.ifBlank { "热水器" }
+        if (PrefsHelper.isBleDevice(sn)) {
+            val result = BleOrderStop.stop(applicationContext, target, automatic)
+            if (result == null || result is BleShowerController.SettleOutcome.CloseFailed) {
+                if (result != null || BleArbiter.busySnCode() == null) failed(target, automatic)
                 return
             }
-
-            CloseDisposition.RESTORE_UNCONFIRMED -> {
-                val message = (closeResult as CloseOutcome.Unconfirmed).message
-                AppLogger.w("ShowerWatch 停止未确认 $snCode: $message")
-                Notifier.showCloseUnconfirmed(this, deviceName)
-                ShowerEvents.notifyOrdersRestored()
-                return
+            val amount = (result as? BleShowerController.SettleOutcome.Uploaded)?.let {
+                MoneyFormat.milliToYuan(it.rawUpMoney)
             }
-
-            CloseDisposition.COMPLETE -> Unit
+            val detail = when {
+                result is BleShowerController.SettleOutcome.PartialSettlement ->
+                    "已停水，结算待确认。请靠近水表重新连接并核对账单"
+                result is BleShowerController.SettleOutcome.Uploaded && !result.recordCleared ->
+                    "账单已结清，设备清理待确认。请靠近水表核对"
+                else -> null
+            }
+            val elapsed = elapsedSec(target.startedAtMs)
+            Notifier.clearStopWarning(this, target)
+            if (automatic) Notifier.showAutoClosed(this, name, elapsed, amount, detail)
+            else Notifier.showFinished(this, name, elapsed, amount, detail)
+            ShowerEvents.notifyFinished(ShowerEvents.Finished(sn, name, elapsed, amount, automatic, target, detail = detail))
+            return
         }
 
-        // 关阀走完了才收掉「正在关闭…」，卡片从它直接跳到「空闲」，
-        // 中间不会再闪一下「使用中」
+        // 自动停止必须有原订单号。不能把到期后查询到的同一账号下一单当成旧单去关。
+        if (automatic && order.orderNo.isBlank()) {
+            failed(target, true)
+            return
+        }
+        val orderNo = order.orderNo.ifBlank { ShowerController.resolveOrderNo(sn, target) }
+        val context = ProjectAuthRepository.forDevice(sn)
+        if (target.currentOrder() == null || ShowerController.isClosing(sn)) return
+        when (val result = ShowerController.closeValve(sn, orderNo, target)) {
+            is CloseOutcome.Closed -> settleCloud(target, orderNo, name, context,
+                automatic && result.replacingOrderOwner == null, result.replacingOrderOwner)
+            is CloseOutcome.Failed, is CloseOutcome.Unconfirmed -> failed(target, automatic)
+        }
+    }
 
-        // 只有关阀确认成功后，App 才能退出使用页并展示完成状态。
-        ShowerEvents.notifyFinished(
-            ShowerEvents.Finished(snCode, deviceName, elapsed, null, autoClosed = false, target = target,
-                replacingOrderOwner = (closeResult as CloseOutcome.Closed).replacingOrderOwner)
-        )
-
-        // 关阀已经确认，账单还在路上——先挂一条「结算中」。
-        // 它和结束通知**用的是同一个 id**，所以下面 showFinished 是**原地更新**，
-        // 用户看到的是同一条通知从「结算中」变成「消费 ¥x.xx」，不会蹦出两条。
-        Notifier.showSettling(this, Notifier.ID_FINISHED, "使用结束 · $deviceName", elapsed)
-
+    private suspend fun settleCloud(
+        target: ShowerOrderTarget, orderNo: String, name: String, context: ProjectAuthContext,
+        automatic: Boolean, replacingOrderOwner: Boolean?
+    ) {
+        val sn = target.snCode
+        Notifier.clearStopWarning(this, target)
+        val elapsed = elapsedSec(target.startedAtMs)
+        val event = ShowerEvents.Finished(sn, name, elapsed, null, automatic, target, replacingOrderOwner)
+        if (!automatic) ShowerEvents.notifyFinished(event)
+        val noticeId = if (automatic) Notifier.ID_AUTO_CLOSED else Notifier.ID_FINISHED
+        val title = if (automatic) "本次用水已自动结束" else "使用结束"
+        Notifier.showSettling(this, noticeId, "$title · $name", elapsed)
         val money = try {
-            SettlementEngine.settleAmount(orderNo, startedAt, snCode, deviceName, settlementContext)
+            SettlementEngine.settleAmount(orderNo, target.startedAtMs, sn, name, context)
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) { null }
-
-        Notifier.showFinished(this, deviceName, elapsed, money)
-        AppLogger.i("ShowerWatch 用户结束 $snCode 用时 ${elapsed}s 消费 $money")
+        if (automatic) {
+            Notifier.showAutoClosed(this, name, elapsed, money)
+            ShowerEvents.notifyFinished(event.copy(money = money))
+        } else Notifier.showFinished(this, name, elapsed, money)
     }
 
     /** 关闭常规提醒时也保留前台运行，由 Notifier 提供低优先级的后台提示。 */

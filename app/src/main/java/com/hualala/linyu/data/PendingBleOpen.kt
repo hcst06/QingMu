@@ -7,7 +7,8 @@ import com.hualala.linyu.model.OrderStatus
 /** 已准备写入费率、但尚未确认的蓝牙订单。独立于活跃订单。 */
 internal data class PendingBleOpen(
     val session: BleShowerController.Session,
-    val startedAt: Long
+    val startedAt: Long,
+    val deviceSeconds: Int? = null
 ) {
     fun matchesDevice(owner: String, context: ProjectAuthContext, sn: String, address: String): Boolean =
         session.authOwner == owner && session.projectId == context.projectId &&

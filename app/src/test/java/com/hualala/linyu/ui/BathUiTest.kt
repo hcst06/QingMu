@@ -87,6 +87,24 @@ class BathUiTest {
         screen.runOnIdle { assertEquals(1, taps) }
     }
 
+    @Test fun passingDeadlineAllowsManualStopUntilClosureConfirmed() {
+        val remaining = mutableStateOf(61)
+        val stopping = mutableStateOf(false)
+        screen.setContent { WaterTheme {
+            InUse("示例", "TEST-03", 121, remaining.value, 5.0, stopping.value, false, {}, { stopping.value = true })
+        } }
+        screen.onNodeWithText("01:01 后尝试停水结算").assertExists()
+        screen.runOnIdle { remaining.value = 0 }
+        screen.onNodeWithText("后尝试停水结算", substring = true).assertDoesNotExist()
+        screen.onNodeWithText("已超时", substring = true).assertDoesNotExist()
+        screen.runOnIdle { remaining.value = -1 }
+        screen.onNodeWithText("已超时，停水尚未确认").assertExists()
+        screen.onNodeWithText("手动重试", substring = true).assertExists()
+        screen.onNodeWithText("停止并结算").performScrollTo().performClick()
+        screen.onNodeWithText("手动重试", substring = true).assertDoesNotExist()
+        screen.onNodeWithText("正在核对停水状态").assertIsNotEnabled()
+    }
+
     @Test fun rechargeDoesNotOpenExternalAppsUntilUserChooses() {
         var launches = 0
         screen.setContent { WaterTheme { RechargeSheet({}, { launches++ }) } }

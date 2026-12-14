@@ -1,9 +1,11 @@
 package com.hualala.linyu.utils
 
 import com.hualala.linyu.data.ConsumptionCachePolicy
+import com.hualala.linyu.data.OrderTimeout
 
 import android.content.Context
 import android.content.SharedPreferences
+import androidx.core.content.edit
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import com.google.gson.Gson
@@ -47,6 +49,11 @@ object PrefsHelper {
         }
         prefs = encrypted
     }
+
+    // 邀请验证属于本次安装，退出校园账号时保留。仅记录已通过的版本摘要。
+    internal var verifiedInvitation: String
+        get() = prefs.getString("verifiedInvitation", "").orEmpty()
+        set(value) = prefs.edit { putString("verifiedInvitation", value) }
 
     var loginCode: String get() = prefs.getString("loginCode", "") ?: ""; set(v) = prefs.edit().putString("loginCode", v).apply()
     var userId: String get() = prefs.getString("userId", "") ?: ""; set(v) = prefs.edit().putString("userId", v).apply()
@@ -398,22 +405,15 @@ object PrefsHelper {
     // ── 自动关停倒计时（以毫秒时间戳持久化，App 重启后可恢复） ──
     private fun autoDisconKey(snCode: String) = "autoDiscon_$snCode"
 
-    /** 剩余秒数，依据持久化的截止时间戳计算；无记录返回 0 */
-    fun getAutoDisconRemain(snCode: String): Int {
-        val deadline = prefs.getLong(autoDisconKey(snCode), 0L)
-        if (deadline <= 0L) return 0
-        val remain = ((deadline - System.currentTimeMillis()) / 1000).toInt()
-        return if (remain > 0) remain else 0
-    }
+    fun autoDisconDeadline(snCode: String): Long = prefs.getLong(autoDisconKey(snCode), 0L)
 
-    /** 设置剩余秒数，转换为截止时间戳保存 */
-    fun setAutoDisconRemain(snCode: String, seconds: Int) {
-        if (seconds <= 0) {
-            prefs.edit().remove(autoDisconKey(snCode)).apply()
-        } else {
-            prefs.edit().putLong(autoDisconKey(snCode), System.currentTimeMillis() + seconds * 1000L).apply()
-        }
-    }
+    fun getAutoDisconRemain(snCode: String): Int =
+        OrderTimeout.remainingSeconds(autoDisconDeadline(snCode), System.currentTimeMillis())
 
-    fun clearAutoDiscon(snCode: String) = prefs.edit().remove(autoDisconKey(snCode)).apply()
+    fun setOrderClock(snCode: String, startedAtMs: Long, deadlineMs: Long = 0L) {
+        val editor = prefs.edit().putLong("startedAt_$snCode", startedAtMs)
+        if (deadlineMs > 0) editor.putLong(autoDisconKey(snCode), deadlineMs)
+        else editor.remove(autoDisconKey(snCode))
+        editor.apply()
+    }
 }
