@@ -1,18 +1,40 @@
 # 构建与核验
 
-轻沐 1.0 的应用 ID 为 `app.qingmu.water`，版本号为 `1`。最低版本为 Android 8.0（API 26），目标版本为 API 36。
+最低版本为 Android 8.0（API 26），目标版本为 API 36。
+
+| 版本 | 应用 ID | versionCode |
+| --- | --- | --- |
+| 1.1 Beta 1 · 轻沐·测试 | `app.qingmu.water.preview` | 2 |
+| 1.0 · 轻沐 | `app.qingmu.water` | 1 |
 
 ## 构建 Android 应用
 
 使用 JDK 21、Android SDK Platform 36 和 Build Tools 36.0.0。配置 `ANDROID_HOME`，或者在本地 `local.properties` 设置 `sdk.dir`。首次构建需要下载 Gradle 和 Maven 依赖。
 
 ```sh
-./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleRelease
+./gradlew :app:testDebugUnitTest :app:lintDebug :app:assemblePreview
 ```
 
-Windows 使用 `gradlew.bat`。发布构建启用 R8 和资源裁剪，输出 `app/build/outputs/apk/release/app-release-unsigned.apk`。如需安装自编译版本，请在 Android Studio 用 **Generate Signed Bundle / APK** 生成并保管自己的签名。仓库不含发行私钥。签名不同的安装包不能直接相互覆盖。
+Windows 使用 `gradlew.bat`。测试构建启用 R8 和资源裁剪，输出 `app/build/outputs/apk/preview/app-preview.apk`。它使用本机构建环境的调试证书签名，关闭应用调试功能。不同电脑的调试证书通常不同。
+
+运行 `:app:assembleRelease` 可生成 `app/build/outputs/apk/release/app-release-unsigned.apk`。如需安装自编译版本，请在 Android Studio 用 **Generate Signed Bundle / APK** 生成并保管自己的签名。仓库不含发行私钥。签名不同的安装包不能直接相互覆盖。
 
 源码主目录为 [app/src/main/java/com/hualala/linyu](../app/src/main/java/com/hualala/linyu)，沿用上游的源码命名空间。测试目录为 [app/src/test](../app/src/test)。演示校区和 TEST-03 水表来自离线测试，发布包不包含这些测试界面数据。
+
+## 核验 1.1 Beta 1
+
+```sh
+sha256sum QingMu-1.1-beta.1.apk
+apksigner verify --verbose --print-certs QingMu-1.1-beta.1.apk
+```
+
+| 项目 | 值 |
+| --- | --- |
+| 文件字节数 | 2,426,700 |
+| 文件 SHA-256 | `0e1d30497e225c58bc94b9fc29516693cdb97cfb2b8cfb30abcd90b8976b49eb` |
+| 测试签名证书 SHA-256 | `42619b44efd131cb80815676f2ad55f938049470071c055d0f636cf1cb93b9df` |
+
+测试版在设备上校验公开邀请码，不能用它限制特定身份的用户。校园账号登录和用水授权仍由趣智校园处理。
 
 ## 核验轻沐 1.0
 
